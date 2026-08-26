@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Comment Timestamps
 // @namespace    yt-timestamps
-// @version      1.3.0
+// @version      1.3.1
 // @description  Use native YouTube chapters when the description has timestamps; otherwise merge timestamp lists from comments.
 // @author       yt-timestamps
 // @match        https://www.youtube.com/*
@@ -34,6 +34,13 @@
   let hostEl = null;
   let parsedYtcfg = null;
   let panelVisible = false;
+  let commentStore = new Map();
+  let commentsObserver = null;
+  let commentsAttachObserver = null;
+  let commentsIngestTimer = 0;
+  let commentsScrollHandler = null;
+  let usingNativeChapters = false;
+  let livePanelVideoId = null;
 
   const LINE_RE = /^\s*[[({]?((?:\d{1,2}:)?\d{1,2}:\d{2})[\])}]?\s*(?:[-–—:|·•.]\s*)?(.*)$/;
   const GLOBAL_TIME_RE = /(?:^|[\s[({])((?:\d{1,2}:)?\d{1,2}:\d{2})(?=$|[\s\])},.;\-–—:|])/g;
@@ -738,18 +745,27 @@
     return { comments, nextToken };
   }
 
+  function commentKey(comment) {
+    return comment.id || `${comment.author}:${(comment.text || '').slice(0, 80)}`;
+  }
+
   function scrapeDomComments() {
     const threads = document.querySelectorAll(
-      'ytd-comments #contents > ytd-comment-thread-renderer'
+      'ytd-comments ytd-comment-thread-renderer, ytd-item-section-renderer#sections ytd-comment-thread-renderer'
     );
     const comments = [];
     threads.forEach((thread) => {
-      const textEl = thread.querySelector('#content-text, yt-attributed-string#content-text');
-      const authorEl = thread.querySelector('#author-text, a[href^="/@"]');
+      const replies = thread.querySelector('#replies');
+      const textEl = [...thread.querySelectorAll('#content-text, yt-attributed-string#content-text')].find(
+        (el) => !replies || !replies.contains(el)
+      );
+      const authorEl = thread.querySelector('#author-text, a#author-text, #author-comment-badge, a[href^="/@"]');
       const text = textEl?.textContent?.trim() || '';
       if (!text) return;
+      const href = thread.querySelector('a[href*="lc="]')?.getAttribute('href') || '';
+      const lc = href.match(/[?&]lc=([^&]+)/);
       comments.push({
-        id: thread.getAttribute('id') || '',
+        id: (lc && decodeURIComponent(lc[1])) || thread.getAttribute('id') || '',
         author: authorEl?.textContent?.trim() || 'Unknown',
         text,
         likes: parseCount(
@@ -758,6 +774,94 @@
       });
     });
     return comments;
+  }
+
+  function ingestComments(comments) {
+    let added = 0;
+    for (const comment of comments) {
+      if (!comment?.text) continue;
+      const key = commentKey(comment);
+      if (commentStore.has(key)) continue;
+      commentStore.set(key, comment);
+      added += 1;
+    }
+    return added;
+  }
+
+  function refreshPanelFromStore(videoId) {
+    if (usingNativeChapters || getVideoId() !== videoId) return false;
+    const lists = buildTimestampLists([...commentStore.values()]);
+    if (!lists.length) {
+      hidePanel();
+      return false;
+    }
+    const merged = mergeTimestampLists(lists);
+    const signature = `${merged.primary?.id || ''}:${merged.entries.length}:${merged.added}:${merged.entries.map((item) => item.seconds).join(',')}`;
+    if (panelState?.signature === signature) return true;
+    const host = ensureHost();
+    renderList(host, merged, videoId);
+    mountHost(host);
+    if (panelState) panelState.signature = signature;
+    return true;
+  }
+
+  function stopCommentsObserver() {
+    commentsObserver?.disconnect();
+    commentsObserver = null;
+    commentsAttachObserver?.disconnect();
+    commentsAttachObserver = null;
+    if (commentsScrollHandler) {
+      window.removeEventListener('scroll', commentsScrollHandler, true);
+      document.removeEventListener('scroll', commentsScrollHandler, true);
+      commentsScrollHandler = null;
+    }
+    if (commentsIngestTimer) {
+      clearTimeout(commentsIngestTimer);
+      commentsIngestTimer = 0;
+    }
+  }
+
+  function observeLoadedComments(videoId) {
+    stopCommentsObserver();
+    livePanelVideoId = videoId;
+
+    const ingestVisible = () => {
+      if (usingNativeChapters || getVideoId() !== videoId) return;
+      ingestComments(scrapeDomComments());
+      refreshPanelFromStore(videoId);
+    };
+
+    const watchRoot = (rootEl) => {
+      if (!rootEl || commentsObserver) return;
+      commentsObserver = new MutationObserver(() => {
+        clearTimeout(commentsIngestTimer);
+        commentsIngestTimer = setTimeout(ingestVisible, 250);
+      });
+      commentsObserver.observe(rootEl, { childList: true, subtree: true });
+      commentsScrollHandler = () => {
+        clearTimeout(commentsIngestTimer);
+        commentsIngestTimer = setTimeout(ingestVisible, 250);
+      };
+      window.addEventListener('scroll', commentsScrollHandler, { passive: true, capture: true });
+      document.addEventListener('scroll', commentsScrollHandler, { passive: true, capture: true });
+    };
+
+    const commentsRoot = document.querySelector('ytd-comments, #comments');
+    if (commentsRoot) {
+      watchRoot(commentsRoot);
+      ingestVisible();
+      return;
+    }
+
+    commentsAttachObserver = new MutationObserver(() => {
+      const found = document.querySelector('ytd-comments, #comments');
+      if (!found) return;
+      commentsAttachObserver?.disconnect();
+      commentsAttachObserver = null;
+      watchRoot(found);
+      ingestVisible();
+    });
+    commentsAttachObserver.observe(document.documentElement, { childList: true, subtree: true });
   }
 
   async function waitForCommentsToken(videoId, signal) {
@@ -799,7 +903,7 @@
     const lists = [];
     for (const comment of comments) {
       const timestamps = parseTimestampEntries(comment.text);
-      if (timestamps.length < MIN_TIMESTAMPS) continue;
+      if (!timestamps.length) continue;
       lists.push({
         id: comment.id,
         author: comment.author,
@@ -816,6 +920,7 @@
       if (b.likes !== a.likes) return b.likes - a.likes;
       return b.descriptionChars - a.descriptionChars;
     });
+    if (!lists.some((list) => list.timestamps.length >= MIN_TIMESTAMPS)) return [];
     return lists;
   }
 
@@ -831,8 +936,6 @@
       merged: false,
     }));
 
-    let added = 0;
-    const extraAuthors = new Set();
     for (const list of lists.slice(1)) {
       for (const item of list.timestamps) {
         const existing = entries.find((entry) => isSameEvent(entry, item));
@@ -851,13 +954,46 @@
           sourceId: list.id,
           merged: true,
         });
-        extraAuthors.add(list.author);
-        added += 1;
       }
     }
 
-    entries.sort((a, b) => a.seconds - b.seconds);
-    return { entries, primary, extraSources: extraAuthors.size, added };
+    const collapsed = collapseNearbyTimestamps(entries, primary.id);
+    collapsed.sort((a, b) => a.seconds - b.seconds);
+    const added = collapsed.filter((item) => item.merged).length;
+    const remainingAuthors = new Set(
+      collapsed.filter((item) => item.merged).map((item) => item.sourceAuthor)
+    );
+    return { entries: collapsed, primary, extraSources: remainingAuthors.size, added };
+  }
+
+  function isFromPrimary(entry, primaryId) {
+    return Boolean(primaryId) && entry.sourceId === primaryId && !entry.merged;
+  }
+
+  function collapseNearbyTimestamps(entries, primaryId) {
+    const sorted = [...entries].sort((a, b) => {
+      if (a.seconds !== b.seconds) return a.seconds - b.seconds;
+      return Number(a.merged) - Number(b.merged);
+    });
+    const kept = [];
+    for (const item of sorted) {
+      const index = kept.findIndex(
+        (entry) => Math.abs(entry.seconds - item.seconds) <= DEDUPE_SECONDS
+      );
+      if (index === -1) {
+        kept.push({ ...item });
+        continue;
+      }
+      const current = kept[index];
+      const currentPrimary = isFromPrimary(current, primaryId);
+      const itemPrimary = isFromPrimary(item, primaryId);
+      if (itemPrimary && !currentPrimary) {
+        kept[index] = { ...item };
+      } else if (!currentPrimary && !itemPrimary && item.seconds < current.seconds) {
+        kept[index] = { ...item };
+      }
+    }
+    return kept;
   }
 
   const THEME = {
@@ -1224,6 +1360,10 @@
   }
 
   function removeHost() {
+    stopCommentsObserver();
+    usingNativeChapters = false;
+    commentStore = new Map();
+    livePanelVideoId = null;
     hidePanel();
     hostEl?.remove();
     hostEl = null;
@@ -1279,6 +1419,9 @@
 
   function renderList(host, merged, videoId) {
     panelVisible = true;
+    const previousFilter = host.shadowRoot?.querySelector('.filter')?.value || '';
+    const previousScroll = host.shadowRoot?.querySelector('.list')?.scrollTop || 0;
+    const wasCollapsed = host.shadowRoot?.querySelector('.body')?.hasAttribute('hidden') || false;
     const useHours = merged.entries.some((item) => item.seconds >= 3600);
     const sourceHref = merged.primary?.id
       ? `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}&lc=${encodeURIComponent(merged.primary.id)}`
@@ -1314,7 +1457,7 @@
         <input class="filter" type="search" placeholder="Filter timestamps" spellcheck="false">
         <div class="list">${rows}</div>
       `,
-      collapsed: false,
+      collapsed: wasCollapsed,
       showCopy: true,
     });
 
@@ -1331,14 +1474,20 @@
     });
 
     const filter = host.shadowRoot.querySelector('.filter');
-    filter.addEventListener('input', () => {
+    const applyFilter = () => {
       const q = filter.value.trim().toLowerCase();
       host.shadowRoot.querySelectorAll('.row').forEach((row, index) => {
         const item = merged.entries[index];
         const hay = `${formatTime(item.seconds, useHours)} ${item.description} ${item.sourceAuthor}`.toLowerCase();
         row.classList.toggle('hidden', Boolean(q) && !hay.includes(q));
       });
-    });
+    };
+    filter.addEventListener('input', applyFilter);
+    if (previousFilter) {
+      filter.value = previousFilter;
+      applyFilter();
+    }
+    if (previousScroll) list.scrollTop = previousScroll;
 
     host.shadowRoot.querySelector('.copy').addEventListener('click', async (event) => {
       const text = merged.entries
@@ -1366,7 +1515,7 @@
     });
 
     bindToggle(host);
-    panelState = { merged, useHours, host };
+    panelState = { merged, useHours, host, signature: panelState?.signature || '' };
     startTimeTracking();
   }
 
@@ -1427,11 +1576,16 @@
     lastActiveIndex = -1;
     panelState = null;
     parsedYtcfg = null;
+    stopCommentsObserver();
+    commentStore = new Map();
+    usingNativeChapters = false;
+    livePanelVideoId = videoId;
     hidePanel();
     console.info('[yt-comment-timestamps] scanning', videoId);
 
     try {
       if (await shouldUseNativeChapters(signal)) {
+        usingNativeChapters = true;
         hidePanel();
         const opened = await openNativeChaptersPanelWithRetry(signal);
         console.info(
@@ -1441,47 +1595,30 @@
         return;
       }
 
-      let lastSignature = '';
-      const applyComments = (comments) => {
-        const lists = buildTimestampLists(comments);
-        if (!lists.length) return false;
-        const merged = mergeTimestampLists(lists);
-        const signature = `${merged.primary?.id || ''}:${merged.entries.length}:${merged.added}`;
-        if (signature === lastSignature) return true;
-        lastSignature = signature;
-        const host = ensureHost();
-        renderList(host, merged, videoId);
-        mountHost(host);
-        return true;
-      };
+      const applyStore = () => refreshPanelFromStore(videoId);
 
       const comments = await fetchComments(
         videoId,
-        (partial) => applyComments(partial),
+        (partial) => {
+          ingestComments(partial);
+          applyStore();
+        },
         signal
       );
-      const fromDom = scrapeDomComments();
-      const byKey = new Map();
-      for (const comment of [...comments, ...fromDom]) {
-        const key = comment.id || `${comment.author}:${comment.text.slice(0, 80)}`;
-        if (!byKey.has(key)) byKey.set(key, comment);
-      }
-      const found = applyComments([...byKey.values()]);
+      ingestComments(comments);
+      ingestComments(scrapeDomComments());
+      const found = applyStore();
+      observeLoadedComments(videoId);
       if (!found) {
-        hidePanel();
-        console.info('[yt-comment-timestamps] no timestamp comments');
+        console.info('[yt-comment-timestamps] no timestamp comments yet; watching comment loads');
       }
     } catch (error) {
       if (error?.name === 'AbortError') return;
       console.warn('[yt-comment-timestamps]', error);
-      const lists = buildTimestampLists(scrapeDomComments());
-      if (lists.length) {
-        const host = ensureHost();
-        renderList(host, mergeTimestampLists(lists), videoId);
-        mountHost(host);
-        return;
-      }
-      hidePanel();
+      ingestComments(scrapeDomComments());
+      const found = refreshPanelFromStore(videoId);
+      observeLoadedComments(videoId);
+      if (!found) hidePanel();
     }
   }
 

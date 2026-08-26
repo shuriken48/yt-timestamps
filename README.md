@@ -6,7 +6,7 @@ If a video already has chapters (from the description or YouTube’s chapter dat
 
 If it does not, the script scans comments for timestamp lists, keeps the comment with the most timestamps, merges unique times from the others, and shows a panel at the top of the related-videos column. Click a row to seek. The panel stays hidden when no timestamp list is found.
 
-Current script version: **1.3.0**.
+Current script version: **1.3.1**.
 
 ## Install
 
@@ -20,8 +20,8 @@ To update later, paste the new file over the existing script in Violentmonkey. T
 ## What it does
 
 - **Native chapters first.** Description timestamps or YouTube chapter markers → native Chapters engagement panel; no comment scan and no custom panel.
-- **Comment timestamps otherwise.** Top comments are fetched through YouTube’s own watch API (no API key). A comment counts as a list if it has at least two timestamps.
-- **Merge.** Longest list wins (likes, then description length, as tie-breakers). Other lists add times that are not already covered (same second, or the same event a few seconds apart with a similar title).
+- **Comment timestamps otherwise.** Top comments are fetched through YouTube’s own watch API (no API key). A comment counts as a list if it has at least two timestamps. Scrolling the comments section loads more comments into the panel as they appear.
+- **Merge.** Longest list wins (likes, then description length, as tie-breakers). Other comments add times that are not already covered. If two times are the same or within a few seconds, the longest list keeps its entry; otherwise the earlier time is kept.
 - **UI.** Dark/light follows YouTube. Entries added from other comments are marked `+`. Filter and **Copy** are in the panel header.
 
 ## Configuration

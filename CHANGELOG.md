@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.3.1
+
+- Watch the comments section as you scroll and add newly loaded timestamps to the panel.
+- When two times are the same or within a few seconds, keep the entry from the longest timestamp comment; otherwise keep the earlier one.
+
 ## 1.3.0
 
 - Prefer YouTube’s native Chapters panel when the description or player already has chapters.
