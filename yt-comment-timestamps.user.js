@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         YouTube Comment Timestamps
 // @namespace    yt-timestamps
-// @version      1.3.1
-// @description  Use native YouTube chapters when the description has timestamps; otherwise merge timestamp lists from comments.
+// @version      1.3.2
+// @description  Open native YouTube chapters when they exist; otherwise merge timestamps from comments, with a refresh button for newly loaded comments.
 // @author       yt-timestamps
 // @match        https://www.youtube.com/*
 // @match        https://m.youtube.com/*
@@ -19,6 +19,7 @@
 
   const HOST_ID = 'yt-comment-timestamps-host';
   const MIN_TIMESTAMPS = 2;
+  const MIN_NATIVE_CHAPTERS = 3;
   const MAX_PAGES = 12;
   const MAX_COMMENTS = 240;
   const DEDUPE_SECONDS = 5;
@@ -35,12 +36,7 @@
   let parsedYtcfg = null;
   let panelVisible = false;
   let commentStore = new Map();
-  let commentsObserver = null;
-  let commentsAttachObserver = null;
-  let commentsIngestTimer = 0;
-  let commentsScrollHandler = null;
   let usingNativeChapters = false;
-  let livePanelVideoId = null;
 
   const LINE_RE = /^\s*[[({]?((?:\d{1,2}:)?\d{1,2}:\d{2})[\])}]?\s*(?:[-–—:|·•.]\s*)?(.*)$/;
   const GLOBAL_TIME_RE = /(?:^|[\s[({])((?:\d{1,2}:)?\d{1,2}:\d{2})(?=$|[\s\])},.;\-–—:|])/g;
@@ -230,50 +226,6 @@
     'engagement-panel-macro-markers-auto-chapters',
   ];
 
-  function runsToPlain(runs) {
-    if (!Array.isArray(runs)) return '';
-    return runs.map((run) => run.text || '').join('');
-  }
-
-  function getDescriptionText() {
-    const chunks = [];
-    try {
-      const short = root.ytInitialPlayerResponse?.videoDetails?.shortDescription;
-      if (short) chunks.push(short);
-    } catch {
-      /* isolated world */
-    }
-    const player = parseInlineJson('ytInitialPlayerResponse');
-    if (player?.videoDetails?.shortDescription) chunks.push(player.videoDetails.shortDescription);
-
-    const data = getInitialData();
-    const contents = data?.contents?.twoColumnWatchNextResults?.results?.results?.contents || [];
-    for (const block of contents) {
-      const secondary = block.videoSecondaryInfoRenderer;
-      if (!secondary) continue;
-      if (secondary.attributedDescription?.content) chunks.push(secondary.attributedDescription.content);
-      if (secondary.description?.simpleText) chunks.push(secondary.description.simpleText);
-      const fromRuns = runsToPlain(secondary.description?.runs);
-      if (fromRuns) chunks.push(fromRuns);
-    }
-    for (const panel of data?.engagementPanels || []) {
-      const items =
-        panel.engagementPanelSectionListRenderer?.content?.structuredDescriptionContentRenderer?.items || [];
-      for (const item of items) {
-        const body = item.expandableVideoDescriptionBodyRenderer;
-        if (!body) continue;
-        if (body.attributedDescriptionBodyText?.content) chunks.push(body.attributedDescriptionBodyText.content);
-        const fromRuns = runsToPlain(body.descriptionBodyText?.runs);
-        if (fromRuns) chunks.push(fromRuns);
-      }
-    }
-    const expander = document.querySelector(
-      '#description-inline-expander, ytd-text-inline-expander, #attributed-snippet-text, ytd-watch-metadata #description'
-    );
-    if (expander?.textContent) chunks.push(expander.textContent);
-    return chunks.sort((a, b) => b.length - a.length)[0] || '';
-  }
-
   function countNativeChapters(data) {
     if (!data) return 0;
     let count = 0;
@@ -298,17 +250,9 @@
     return count;
   }
 
-  function descriptionHasTimestampList() {
-    return parseTimestampEntries(getDescriptionText()).length >= MIN_TIMESTAMPS;
-  }
-
   function videoHasNativeChapters() {
-    if (countNativeChapters(getInitialData()) >= MIN_TIMESTAMPS) return true;
-    if (document.querySelectorAll('ytd-macro-markers-list-item-renderer').length >= MIN_TIMESTAMPS) {
-      return true;
-    }
-    const title = document.querySelector('.ytp-chapter-title-content');
-    return Boolean(title && title.textContent.trim());
+    if (countNativeChapters(getInitialData()) >= MIN_NATIVE_CHAPTERS) return true;
+    return document.querySelectorAll('ytd-macro-markers-list-item-renderer').length >= MIN_NATIVE_CHAPTERS;
   }
 
   function isChaptersPanelOpen() {
@@ -401,8 +345,6 @@
       viewAll.click();
       if (isChaptersPanelOpen()) return true;
     }
-    const chapterTitle = document.querySelector('.ytp-chapter-title, .ytp-chapter-container button');
-    if (chapterTitle) chapterTitle.click();
     return isChaptersPanelOpen();
   }
 
@@ -415,16 +357,16 @@
   }
 
   async function shouldUseNativeChapters(signal) {
-    if (videoHasNativeChapters() || descriptionHasTimestampList()) return true;
-    for (let i = 0; i < 8; i++) {
+    if (videoHasNativeChapters()) return true;
+    const immediate = getInitialData();
+    if (immediate && countNativeChapters(immediate) === 0) return false;
+    for (let i = 0; i < 6; i++) {
       await sleep(150, signal);
-      if (videoHasNativeChapters() || descriptionHasTimestampList()) return true;
+      if (videoHasNativeChapters()) return true;
       const data = getInitialData();
-      if (data && countNativeChapters(data) === 0 && !descriptionHasTimestampList()) {
-        return false;
-      }
+      if (data && countNativeChapters(data) === 0) return false;
     }
-    return videoHasNativeChapters() || descriptionHasTimestampList();
+    return videoHasNativeChapters();
   }
 
   function parseCount(value) {
@@ -796,6 +738,10 @@
       return false;
     }
     const merged = mergeTimestampLists(lists);
+    if (merged.entries.length < MIN_TIMESTAMPS) {
+      hidePanel();
+      return false;
+    }
     const signature = `${merged.primary?.id || ''}:${merged.entries.length}:${merged.added}:${merged.entries.map((item) => item.seconds).join(',')}`;
     if (panelState?.signature === signature) return true;
     const host = ensureHost();
@@ -805,63 +751,10 @@
     return true;
   }
 
-  function stopCommentsObserver() {
-    commentsObserver?.disconnect();
-    commentsObserver = null;
-    commentsAttachObserver?.disconnect();
-    commentsAttachObserver = null;
-    if (commentsScrollHandler) {
-      window.removeEventListener('scroll', commentsScrollHandler, true);
-      document.removeEventListener('scroll', commentsScrollHandler, true);
-      commentsScrollHandler = null;
-    }
-    if (commentsIngestTimer) {
-      clearTimeout(commentsIngestTimer);
-      commentsIngestTimer = 0;
-    }
-  }
-
-  function observeLoadedComments(videoId) {
-    stopCommentsObserver();
-    livePanelVideoId = videoId;
-
-    const ingestVisible = () => {
-      if (usingNativeChapters || getVideoId() !== videoId) return;
-      ingestComments(scrapeDomComments());
-      refreshPanelFromStore(videoId);
-    };
-
-    const watchRoot = (rootEl) => {
-      if (!rootEl || commentsObserver) return;
-      commentsObserver = new MutationObserver(() => {
-        clearTimeout(commentsIngestTimer);
-        commentsIngestTimer = setTimeout(ingestVisible, 250);
-      });
-      commentsObserver.observe(rootEl, { childList: true, subtree: true });
-      commentsScrollHandler = () => {
-        clearTimeout(commentsIngestTimer);
-        commentsIngestTimer = setTimeout(ingestVisible, 250);
-      };
-      window.addEventListener('scroll', commentsScrollHandler, { passive: true, capture: true });
-      document.addEventListener('scroll', commentsScrollHandler, { passive: true, capture: true });
-    };
-
-    const commentsRoot = document.querySelector('ytd-comments, #comments');
-    if (commentsRoot) {
-      watchRoot(commentsRoot);
-      ingestVisible();
-      return;
-    }
-
-    commentsAttachObserver = new MutationObserver(() => {
-      const found = document.querySelector('ytd-comments, #comments');
-      if (!found) return;
-      commentsAttachObserver?.disconnect();
-      commentsAttachObserver = null;
-      watchRoot(found);
-      ingestVisible();
-    });
-    commentsAttachObserver.observe(document.documentElement, { childList: true, subtree: true });
+  function refreshFromVisibleComments(videoId) {
+    if (usingNativeChapters || getVideoId() !== videoId) return;
+    ingestComments(scrapeDomComments());
+    refreshPanelFromStore(videoId);
   }
 
   async function waitForCommentsToken(videoId, signal) {
@@ -920,7 +813,6 @@
       if (b.likes !== a.likes) return b.likes - a.likes;
       return b.descriptionChars - a.descriptionChars;
     });
-    if (!lists.some((list) => list.timestamps.length >= MIN_TIMESTAMPS)) return [];
     return lists;
   }
 
@@ -1360,10 +1252,8 @@
   }
 
   function removeHost() {
-    stopCommentsObserver();
     usingNativeChapters = false;
     commentStore = new Map();
-    livePanelVideoId = null;
     hidePanel();
     hostEl?.remove();
     hostEl = null;
@@ -1372,6 +1262,10 @@
 
   function clockIcon() {
     return `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2a10 10 0 1 0 .001 20.001A10 10 0 0 0 12 2Zm0 18a8 8 0 1 1 0-16 8 8 0 0 1 0 16Zm.5-13H11v6l5.2 3.2.8-1.3-4.5-2.7V7Z"/></svg>`;
+  }
+
+  function refreshIcon() {
+    return `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M17.65 6.35A7.96 7.96 0 0 0 12 4V1L7 6l5 5V7c2.76 0 5 2.24 5 5a5 5 0 0 1-8.9 3.1L6.24 16.5A8 8 0 0 0 20 12c0-2.21-.9-4.21-2.35-5.65zM6.35 17.65A7.96 7.96 0 0 0 12 20v3l5-5-5-5v3a5 5 0 0 1-5-5c0-1.02.3-1.96.82-2.75L6.24 7.5A7.96 7.96 0 0 0 4 12c0 2.21.9 4.21 2.35 5.65z"/></svg>`;
   }
 
   function renderShell(host, { title, meta, bodyHtml, collapsed = false, showCopy = false }) {
@@ -1385,6 +1279,9 @@
             <div class="meta">${meta || ''}</div>
           </div>
           <div class="actions">
+            <button class="icon refresh ${showCopy ? '' : 'hidden'}" type="button" aria-label="Refresh timestamps from loaded comments" title="Refresh from loaded comments">
+              ${refreshIcon()}
+            </button>
             <button class="copy ${showCopy ? '' : 'hidden'}" type="button">Copy</button>
             <button class="icon toggle" type="button" aria-label="Toggle timestamp list" title="Toggle">
               <svg viewBox="0 0 24 24"><path d="${collapsed ? 'M7 10l5 5 5-5' : 'M7 14l5-5 5 5'}"/></svg>
@@ -1489,6 +1386,13 @@
     }
     if (previousScroll) list.scrollTop = previousScroll;
 
+    host.shadowRoot.querySelector('.refresh')?.addEventListener('click', (event) => {
+      const button = event.currentTarget;
+      button.disabled = true;
+      refreshFromVisibleComments(videoId);
+      button.disabled = false;
+    });
+
     host.shadowRoot.querySelector('.copy').addEventListener('click', async (event) => {
       const text = merged.entries
         .map((item) => {
@@ -1576,48 +1480,42 @@
     lastActiveIndex = -1;
     panelState = null;
     parsedYtcfg = null;
-    stopCommentsObserver();
     commentStore = new Map();
     usingNativeChapters = false;
-    livePanelVideoId = videoId;
     hidePanel();
     console.info('[yt-comment-timestamps] scanning', videoId);
 
     try {
       if (await shouldUseNativeChapters(signal)) {
-        usingNativeChapters = true;
-        hidePanel();
         const opened = await openNativeChaptersPanelWithRetry(signal);
-        console.info(
-          '[yt-comment-timestamps] using native chapters',
-          opened ? 'panel opened' : 'panel not opened'
-        );
-        return;
+        if (opened) {
+          usingNativeChapters = true;
+          hidePanel();
+          console.info('[yt-comment-timestamps] using native chapters');
+          return;
+        }
+        console.info('[yt-comment-timestamps] native chapters not shown; scanning comments');
       }
-
-      const applyStore = () => refreshPanelFromStore(videoId);
 
       const comments = await fetchComments(
         videoId,
         (partial) => {
           ingestComments(partial);
-          applyStore();
+          refreshPanelFromStore(videoId);
         },
         signal
       );
       ingestComments(comments);
       ingestComments(scrapeDomComments());
-      const found = applyStore();
-      observeLoadedComments(videoId);
+      const found = refreshPanelFromStore(videoId);
       if (!found) {
-        console.info('[yt-comment-timestamps] no timestamp comments yet; watching comment loads');
+        console.info('[yt-comment-timestamps] no timestamp comments');
       }
     } catch (error) {
       if (error?.name === 'AbortError') return;
       console.warn('[yt-comment-timestamps]', error);
       ingestComments(scrapeDomComments());
       const found = refreshPanelFromStore(videoId);
-      observeLoadedComments(videoId);
       if (!found) hidePanel();
     }
   }

@@ -2,11 +2,11 @@
 
 A [Violentmonkey](https://violentmonkey.github.io/) userscript for YouTube watch pages.
 
-If a video already has chapters (from the description or YouTube’s chapter data), the script opens YouTube’s native **Chapters** panel on the right and does nothing else.
+If YouTube already has a real **Chapters** list, the script opens that panel on the right and does not scan comments.
 
-If it does not, the script scans comments for timestamp lists, keeps the comment with the most timestamps, merges unique times from the others, and shows a panel at the top of the related-videos column. Click a row to seek. The panel stays hidden when no timestamp list is found.
+Otherwise it collects timestamps from comments (including comments with only one time), merges them, and shows a panel at the top of the related-videos column. Click a row to seek. After you load more comments, use the refresh button to add newly visible times. The panel stays hidden until at least two unique times are found.
 
-Current script version: **1.3.1**.
+Current script version: **1.3.2**.
 
 ## Install
 
@@ -19,10 +19,10 @@ To update later, paste the new file over the existing script in Violentmonkey. T
 
 ## What it does
 
-- **Native chapters first.** Description timestamps or YouTube chapter markers → native Chapters engagement panel; no comment scan and no custom panel.
-- **Comment timestamps otherwise.** Top comments are fetched through YouTube’s own watch API (no API key). A comment counts as a list if it has at least two timestamps. Scrolling the comments section loads more comments into the panel as they appear.
-- **Merge.** Longest list wins (likes, then description length, as tie-breakers). Other comments add times that are not already covered. If two times are the same or within a few seconds, the longest list keeps its entry; otherwise the earlier time is kept.
-- **UI.** Dark/light follows YouTube. Entries added from other comments are marked `+`. Filter and **Copy** are in the panel header.
+- **Native chapters first.** If YouTube has a chapter list (3+ chapters), open the native Chapters panel and skip comments. If that panel does not open, fall back to comments.
+- **Comment timestamps otherwise.** Top comments are fetched through YouTube’s own watch API (no API key). Every comment timestamp is collected; the panel appears when at least two unique times are found. After you load more comments, use the refresh button in the panel to add them.
+- **Merge.** The comment with the most timestamps is the base list. Other comments add times that are not already covered. If two times are the same or within a few seconds, the longest list keeps its entry; otherwise the earlier time is kept.
+- **UI.** Dark/light follows YouTube. Entries added from other comments are marked `+`. Refresh, filter, and **Copy** are in the panel header.
 
 ## Configuration
 
@@ -30,9 +30,10 @@ There is no settings UI. Limits live at the top of `yt-comment-timestamps.user.j
 
 | Constant | Default | Meaning |
 | --- | --- | --- |
-| `MIN_TIMESTAMPS` | `2` | Minimum times in a comment (or description) to treat it as a list |
-| `MAX_PAGES` | `12` | Comment pages to fetch |
-| `MAX_COMMENTS` | `240` | Comment cap |
+| `MIN_TIMESTAMPS` | `2` | Minimum unique times before the custom panel is shown |
+| `MIN_NATIVE_CHAPTERS` | `3` | Minimum YouTube chapters required to use the native panel |
+| `MAX_PAGES` | `12` | Comment pages to fetch on first load |
+| `MAX_COMMENTS` | `240` | Comment cap for the first fetch |
 | `DEDUPE_SECONDS` | `5` | Times this close are treated as the same event |
 
 The script matches `youtube.com` watch pages, injects into the content script world, and uses no grants.

@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.2
+
+- Fix the panel not appearing when timestamps are spread across single-timestamp comments.
+- Use native Chapters only when YouTube actually has a chapter list; otherwise fall back to comments.
+- Replace live comment watching with a refresh button that re-reads comments already loaded on the page.
+
 ## 1.3.1
 
 - Watch the comments section as you scroll and add newly loaded timestamps to the panel.
