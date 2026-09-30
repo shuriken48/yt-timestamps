@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         YouTube Comment Timestamps
-// @version      1.3.4
+// @version      1.3.6
 // @description  Open native YouTube chapters when they exist; otherwise merge timestamps from comments, with a refresh button for newly loaded comments.
 // @author       Alain Donais
 // @match        https://www.youtube.com/*
@@ -43,7 +43,6 @@
   let watchNextCache = null;
   let nativeLatchVideoId = null;
   let chaptersExpectedVideoId = null;
-  let clickedOpenFor = null;
   let chaptersDismissedFor = null;
   let navigationStartedAt = 0;
   let dataUpdatedForVideoId = null;
@@ -336,57 +335,7 @@
     if (timeline.getAttribute('visibility') !== 'ENGAGEMENT_PANEL_VISIBILITY_EXPANDED') return false;
     if (timeline.hasAttribute('hidden')) return false;
     const rect = timeline.getBoundingClientRect();
-    if (rect.width < 48 || rect.height < 48) return false;
-    return timeline.querySelectorAll('ytd-macro-markers-list-item-renderer').length >= MIN_NATIVE_CHAPTERS;
-  }
-
-  function sendYtCommand(command) {
-    const nodes = [document.querySelector('ytd-watch-flexy'), document.querySelector('ytd-app')].filter(Boolean);
-    for (const el of nodes) {
-      const controller = el.polymerController || el.inst || el;
-      try {
-        if (typeof controller.resolveCommand === 'function') {
-          controller.resolveCommand(command);
-          return true;
-        }
-        if (typeof controller.handleCommand === 'function') {
-          controller.handleCommand(command);
-          return true;
-        }
-      } catch {
-        /* isolated world cannot call page methods */
-      }
-    }
-    return false;
-  }
-
-  function findButtonByLabel(root, pattern) {
-    const nodes = root.querySelectorAll(
-      'button, a, yt-button-shape, yt-button-renderer, ytd-button-renderer'
-    );
-    for (const el of nodes) {
-      const label = (el.getAttribute('aria-label') || '').trim();
-      if (pattern.test(label)) return el;
-      const text = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
-      if (pattern.test(text)) return el;
-    }
-    return null;
-  }
-
-  function findViewAllChaptersButton(root) {
-    const nodes = (root || document).querySelectorAll(
-      'ytd-rich-list-header-renderer yt-button-shape, ytd-rich-list-header-renderer button, ytd-rich-list-header-renderer a, ytd-button-renderer, yt-button-shape, button'
-    );
-    for (const el of nodes) {
-      const text = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
-      if (!/^view all$/i.test(text)) continue;
-      const context = el.closest(
-        'ytd-rich-list-header-renderer, ytd-horizontal-card-list-renderer, ytd-structured-description-content-renderer'
-      );
-      const contextText = context?.innerText || context?.textContent || '';
-      if (/chapter/i.test(contextText)) return el;
-    }
-    return null;
+    return rect.width >= 48 && rect.height >= 48;
   }
 
   function chaptersDismissed() {
@@ -402,116 +351,125 @@
     if (chaptersExpectedVideoId === videoId) usingNativeChapters = true;
   }
 
-  function panelIdFromEvent(event) {
-    const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
-    for (const node of path) {
-      const id = node?.getAttribute?.('target-id');
-      if (id) return id;
-    }
-    const host = event.target?.closest?.('ytd-engagement-panel-section-list-renderer');
-    return host?.getAttribute('target-id') || '';
-  }
-
   function isClosableSidebarPanel(panelId) {
     if (!panelId) return false;
     if (MANAGED_PANEL_IDS.includes(panelId)) return true;
     return /clip/i.test(panelId);
   }
 
-  function eventClosesPanel(event) {
-    const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
-    const nodes = path.length ? path : [event.target];
-    for (const node of nodes) {
-      if (!node?.getAttribute) continue;
-      const label = `${node.getAttribute('aria-label') || ''} ${node.getAttribute('title') || ''}`.trim();
-      const icon = node.getAttribute('icon') || node.querySelector?.('yt-icon')?.getAttribute?.('icon') || '';
-      if (node.id === 'visibility-button' || /\bclose\b/i.test(label) || icon === 'close') return true;
+  function hidePanelElement(panel) {
+    if (!panel) return;
+    panel.setAttribute('visibility', 'ENGAGEMENT_PANEL_VISIBILITY_HIDDEN');
+    panel.setAttribute('hidden', '');
+    panel.style.setProperty('display', 'none', 'important');
+  }
+
+  function hideManagedPanels() {
+    for (const id of MANAGED_PANEL_IDS) {
+      hidePanelElement(
+        document.querySelector(`ytd-engagement-panel-section-list-renderer[target-id="${id}"]`)
+      );
     }
-    return false;
+  }
+
+  function releaseManagedPanels() {
+    const panels = document.querySelectorAll('ytd-engagement-panel-section-list-renderer[target-id]');
+    for (const panel of panels) {
+      if (!isClosableSidebarPanel(panel.getAttribute('target-id') || '')) continue;
+      panel.style.removeProperty('display');
+    }
+  }
+
+  function showChapterPanels() {
+    if (chaptersDismissed()) return false;
+    let shown = false;
+    for (const id of CHAPTER_PANEL_IDS) {
+      const panel = findChapterPanel(id);
+      if (!panel) continue;
+      panel.style.removeProperty('display');
+      panel.setAttribute('visibility', 'ENGAGEMENT_PANEL_VISIBILITY_EXPANDED');
+      panel.removeAttribute('hidden');
+      shown = true;
+    }
+    return shown;
+  }
+
+  function eventPath(event) {
+    const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
+    return path.length ? path : [event.target];
+  }
+
+  function clickClosesSidebarPanel(event) {
+    const nodes = eventPath(event);
+    let panelId = '';
+    let explicitClose = false;
+    let headerButton = false;
+    let inChip = false;
+    for (const node of nodes) {
+      if (!node || node.nodeType !== 1) continue;
+      const tag = node.localName || '';
+      if (tag.includes('chip')) inChip = true;
+      const id = node.getAttribute('target-id') || '';
+      if (isClosableSidebarPanel(id)) panelId = id;
+      const label = `${node.getAttribute('aria-label') || ''} ${node.getAttribute('title') || ''}`;
+      const icon = node.getAttribute('icon') || '';
+      if (
+        node.id === 'visibility-button' ||
+        node.id === 'close-button' ||
+        icon === 'close' ||
+        /\b(close|fermer)\b/i.test(label)
+      ) {
+        explicitClose = true;
+      }
+      if (
+        tag === 'button' ||
+        tag === 'yt-button-shape' ||
+        tag === 'ytd-button-renderer' ||
+        tag === 'yt-icon-button' ||
+        tag === 'tp-yt-paper-icon-button'
+      ) {
+        headerButton = nodes.some((item) => item?.localName === 'ytd-engagement-panel-title-header-renderer');
+      }
+    }
+    if (!panelId) {
+      panelId =
+        event.target?.closest?.('ytd-engagement-panel-section-list-renderer')?.getAttribute('target-id') ||
+        '';
+    }
+    if (!isClosableSidebarPanel(panelId)) return false;
+    if (explicitClose) return true;
+    return headerButton && !inChip;
   }
 
   function onEngagementPanelClick(event) {
-    if (!isClosableSidebarPanel(panelIdFromEvent(event))) return;
-    if (!eventClosesPanel(event)) return;
+    if (!clickClosesSidebarPanel(event)) return;
+    const panel = event.target?.closest?.('ytd-engagement-panel-section-list-renderer');
     dismissNativePanels();
-  }
-
-  function expandChapterPanel(flexy, targetId) {
-    if (chaptersDismissed()) return;
-    sendYtCommand({
-      changeEngagementPanelVisibilityAction: {
-        targetId,
-        visibility: 'ENGAGEMENT_PANEL_VISIBILITY_EXPANDED',
-      },
-    });
-    const panel = findChapterPanel(targetId);
-    const detail = { targetId, visibility: 'ENGAGEMENT_PANEL_VISIBILITY_EXPANDED' };
-    try {
-      (panel || flexy).dispatchEvent(
-        new CustomEvent('yt-change-engagement-panel-visibility-action', {
-          bubbles: true,
-          composed: true,
-          detail,
-        })
-      );
-    } catch {
-      /* ignore */
+    hideManagedPanels();
+    if (panel && !MANAGED_PANEL_IDS.includes(panel.getAttribute('target-id') || '')) {
+      hidePanelElement(panel);
     }
-    if (!panel || chaptersDismissed()) return;
-    panel.setAttribute('visibility', 'ENGAGEMENT_PANEL_VISIBILITY_EXPANDED');
-    panel.removeAttribute('hidden');
-  }
-
-  function openNativeChaptersPanel(allowClick) {
-    if (chaptersDismissed()) return false;
-    if (isChaptersPanelOpen()) return true;
-    const flexy = currentWatchFlexy();
-    if (!flexy) return false;
-
-    sendYtCommand({
-      signalServiceEndpoint: {
-        signal: 'CLIENT_SIGNAL',
-        actions: CHAPTER_PANEL_IDS.map((panelIdentifier) => ({
-          showEngagementPanelEndpoint: { panelIdentifier },
-        })),
-      },
-    });
-    for (const targetId of CHAPTER_PANEL_IDS) expandChapterPanel(flexy, targetId);
-    if (isChaptersPanelOpen()) return true;
-
-    const videoId = getVideoId();
-    if (allowClick && clickedOpenFor !== videoId) {
-      const viewChapters = findButtonByLabel(flexy, /^view chapters$/i);
-      const viewAll = findViewAllChaptersButton(flexy);
-      const button = viewChapters || viewAll;
-      if (button) {
-        clickedOpenFor = videoId;
-        button.click();
-        expandChapterPanel(flexy, TIMELINE_PANEL_ID);
-        for (const targetId of CHAPTER_PANEL_IDS) expandChapterPanel(flexy, targetId);
-      }
-    }
-    return isChaptersPanelOpen();
+    event.preventDefault();
+    event.stopPropagation();
   }
 
   async function pursueNativeChapters(videoId, signal) {
-    const marks = [0, 250, 600, 1200, 2000, 3000, 4500, 6500, 9000];
+    const marks = [0, 250, 700, 1400, 2500, 4000, 6000, 8500];
     let elapsed = 0;
     for (const mark of marks) {
       if (mark > elapsed) await sleep(mark - elapsed, signal);
       elapsed = mark;
-      if (getVideoId() !== videoId || chaptersDismissedFor === videoId) return chaptersDismissedFor === videoId;
-      const settled = navigationSettled(videoId);
-      const opened = openNativeChaptersPanel(settled);
+      if (getVideoId() !== videoId) return false;
       if (chaptersDismissedFor === videoId) return true;
-      if (opened && watchDataReady(videoId)) {
-        await sleep(600, signal);
-        if (getVideoId() !== videoId) return false;
-        if (chaptersDismissedFor === videoId) return true;
-        if (isChaptersPanelOpen()) return true;
-      }
+      if (!watchDataReady(videoId)) continue;
+      showChapterPanels();
+      if (!isChaptersPanelOpen()) continue;
+      await sleep(350, signal);
+      if (getVideoId() !== videoId) return false;
+      if (chaptersDismissedFor === videoId) return true;
+      if (isChaptersPanelOpen()) return true;
     }
-    return isChaptersPanelOpen();
+    return chaptersDismissedFor === videoId || isChaptersPanelOpen();
   }
 
   function noteNativeOpen(videoId) {
@@ -1679,8 +1637,8 @@
     usingNativeChapters = false;
     nativeLatchVideoId = null;
     chaptersExpectedVideoId = null;
-    clickedOpenFor = null;
     chaptersDismissedFor = null;
+    releaseManagedPanels();
     navigationStartedAt = performance.now();
     pageDataSeqAtNav = pageDataSeq;
     if (dataUpdatedForVideoId !== videoId) dataUpdatedForVideoId = null;

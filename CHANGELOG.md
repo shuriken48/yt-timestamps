@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.3.6
+
+- Show the native Chapters panel again, and hide it when its Close button is clicked.
+
+## 1.3.5
+
+- Open Chapters with YouTube’s own control so the sidebar Close button hides the panel.
+
 ## 1.3.4
 
 - Let the Chapters and Clips sidebar panels stay closed. The script no longer forces them open again after you close them.
