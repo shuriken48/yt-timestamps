@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.3.4
+
+- Let the Chapters and Clips sidebar panels stay closed. The script no longer forces them open again after you close them.
+
+## 1.3.3
+
+- Open the native Chapters panel on the first visit to a watch page, including after clicking a video, instead of only after a full reload.
+
 ## 1.3.2
 
 - Fix the panel not appearing when timestamps are spread across single-timestamp comments.

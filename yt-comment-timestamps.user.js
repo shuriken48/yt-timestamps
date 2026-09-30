@@ -1,9 +1,8 @@
 // ==UserScript==
 // @name         YouTube Comment Timestamps
-// @namespace    yt-timestamps
-// @version      1.3.2
+// @version      1.3.4
 // @description  Open native YouTube chapters when they exist; otherwise merge timestamps from comments, with a refresh button for newly loaded comments.
-// @author       yt-timestamps
+// @author       Alain Donais
 // @match        https://www.youtube.com/*
 // @match        https://m.youtube.com/*
 // @match        https://youtube.com/*
@@ -12,7 +11,11 @@
 // @inject-into  content
 // @noframes
 // @license      MIT
+// @copyright    2026 Alain Donais
 // ==/UserScript==
+// Idea and functionality: Alain Donais
+// Implementation: Created with Grok Build (xAI)
+
 
 (function () {
   'use strict';
@@ -37,6 +40,17 @@
   let panelVisible = false;
   let commentStore = new Map();
   let usingNativeChapters = false;
+  let watchNextCache = null;
+  let nativeLatchVideoId = null;
+  let chaptersExpectedVideoId = null;
+  let clickedOpenFor = null;
+  let chaptersDismissedFor = null;
+  let navigationStartedAt = 0;
+  let dataUpdatedForVideoId = null;
+  let pageDataSeq = 0;
+  let pageDataSeqAtNav = 0;
+  let nativePursuitActive = false;
+  let nativePursuitToken = 0;
 
   const LINE_RE = /^\s*[[({]?((?:\d{1,2}:)?\d{1,2}:\d{2})[\])}]?\s*(?:[-–—:|·•.]\s*)?(.*)$/;
   const GLOBAL_TIME_RE = /(?:^|[\s[({])((?:\d{1,2}:)?\d{1,2}:\d{2})(?=$|[\s\])},.;\-–—:|])/g;
@@ -225,15 +239,63 @@
     'engagement-panel-macro-markers-description-chapters',
     'engagement-panel-macro-markers-auto-chapters',
   ];
+  const TIMELINE_PANEL_ID = 'engagement-panel-timeline-view-consolidated';
+  const MANAGED_PANEL_IDS = [...CHAPTER_PANEL_IDS, TIMELINE_PANEL_ID];
+
+  function panelTag(renderer) {
+    const ident = renderer?.panelIdentifier ?? renderer?.identifier ?? '';
+    if (typeof ident === 'string') return ident;
+    if (ident && typeof ident === 'object' && ident.tag) return String(ident.tag);
+    return String(renderer?.targetId || '');
+  }
+
+  function videoIdFromData(data) {
+    return data?.currentVideoEndpoint?.watchEndpoint?.videoId || null;
+  }
+
+  function getInitialDataForVideo(videoId) {
+    const data = getInitialData();
+    // Inline ytInitialData is from the last full load. During SPA navigation it
+    // still describes the previous page, so a zero chapter count is not final.
+    if (!data || videoIdFromData(data) !== videoId) return null;
+    return data;
+  }
+
+  function currentWatchFlexy() {
+    const flexy = document.querySelector('ytd-watch-flexy');
+    if (!flexy) return null;
+    const attr = flexy.getAttribute('video-id');
+    if (attr && attr !== getVideoId()) return null;
+    return flexy;
+  }
+
+  function watchDataReady(videoId) {
+    const attr = document.querySelector('ytd-watch-flexy')?.getAttribute('video-id');
+    if (attr === videoId && pageDataSeq > pageDataSeqAtNav) dataUpdatedForVideoId = videoId;
+    if (attr && attr !== videoId) return false;
+    if (!currentWatchFlexy()) return false;
+    // Full load: the inline payload already belongs to this video.
+    if (getInitialDataForVideo(videoId)) return true;
+    // SPA: a page-data event has caught up with this watch page.
+    return dataUpdatedForVideoId === videoId;
+  }
+
+  function navigationSettled(videoId) {
+    if (watchDataReady(videoId)) return true;
+    return Boolean(
+      navigationStartedAt &&
+        performance.now() - navigationStartedAt > 3000 &&
+        currentWatchFlexy()
+    );
+  }
 
   function countNativeChapters(data) {
     if (!data) return 0;
     let count = 0;
     for (const panel of data.engagementPanels || []) {
       const renderer = panel.engagementPanelSectionListRenderer;
-      const ident = renderer?.panelIdentifier;
-      const id = typeof ident === 'string' ? ident : renderer?.targetId || '';
-      if (!String(id).includes('macro-markers') || !String(id).includes('chapters')) continue;
+      const id = panelTag(renderer);
+      if (!id.includes('macro-markers') || !id.includes('chapters')) continue;
       const items = renderer?.content?.macroMarkersListRenderer?.contents || [];
       count = Math.max(
         count,
@@ -250,20 +312,32 @@
     return count;
   }
 
-  function videoHasNativeChapters() {
-    if (countNativeChapters(getInitialData()) >= MIN_NATIVE_CHAPTERS) return true;
-    return document.querySelectorAll('ytd-macro-markers-list-item-renderer').length >= MIN_NATIVE_CHAPTERS;
+  function findChapterPanel(targetId) {
+    const flexy = currentWatchFlexy();
+    if (!flexy) return null;
+    return (
+      flexy.querySelector(`ytd-engagement-panel-section-list-renderer[target-id="${targetId}"]`) ||
+      document.querySelector(`ytd-engagement-panel-section-list-renderer[target-id="${targetId}"]`)
+    );
   }
 
   function isChaptersPanelOpen() {
-    return Boolean(
-      document.querySelector(
-        CHAPTER_PANEL_IDS.map(
-          (id) =>
-            `ytd-engagement-panel-section-list-renderer[target-id="${id}"][visibility="ENGAGEMENT_PANEL_VISIBILITY_EXPANDED"]`
-        ).join(', ')
-      )
-    );
+    if (!currentWatchFlexy()) return false;
+    for (const id of CHAPTER_PANEL_IDS) {
+      const panel = findChapterPanel(id);
+      if (!panel) continue;
+      if (panel.getAttribute('visibility') !== 'ENGAGEMENT_PANEL_VISIBILITY_EXPANDED') continue;
+      if (panel.hasAttribute('hidden')) continue;
+      const rect = panel.getBoundingClientRect();
+      if (rect.width >= 48 && rect.height >= 48) return true;
+    }
+    const timeline = findChapterPanel(TIMELINE_PANEL_ID);
+    if (!timeline) return false;
+    if (timeline.getAttribute('visibility') !== 'ENGAGEMENT_PANEL_VISIBILITY_EXPANDED') return false;
+    if (timeline.hasAttribute('hidden')) return false;
+    const rect = timeline.getBoundingClientRect();
+    if (rect.width < 48 || rect.height < 48) return false;
+    return timeline.querySelectorAll('ytd-macro-markers-list-item-renderer').length >= MIN_NATIVE_CHAPTERS;
   }
 
   function sendYtCommand(command) {
@@ -286,87 +360,169 @@
     return false;
   }
 
-  function findViewAllChaptersButton() {
-    const nodes = document.querySelectorAll(
-      'ytd-rich-list-header-renderer yt-button-shape, ytd-rich-list-header-renderer button, ytd-rich-list-header-renderer a, ytd-button-renderer, yt-button-shape, button'
+  function findButtonByLabel(root, pattern) {
+    const nodes = root.querySelectorAll(
+      'button, a, yt-button-shape, yt-button-renderer, ytd-button-renderer'
     );
     for (const el of nodes) {
-      if (!/^view all$/i.test((el.textContent || '').trim())) continue;
-      const context = el.closest(
-        'ytd-rich-list-header-renderer, ytd-horizontal-card-list-renderer, ytd-structured-description-content-renderer'
-      );
-      const text = context?.textContent || '';
-      if (/chapter/i.test(text)) return el;
+      const label = (el.getAttribute('aria-label') || '').trim();
+      if (pattern.test(label)) return el;
+      const text = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+      if (pattern.test(text)) return el;
     }
     return null;
   }
 
-  function openNativeChaptersPanel() {
-    const showCommand = {
+  function findViewAllChaptersButton(root) {
+    const nodes = (root || document).querySelectorAll(
+      'ytd-rich-list-header-renderer yt-button-shape, ytd-rich-list-header-renderer button, ytd-rich-list-header-renderer a, ytd-button-renderer, yt-button-shape, button'
+    );
+    for (const el of nodes) {
+      const text = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+      if (!/^view all$/i.test(text)) continue;
+      const context = el.closest(
+        'ytd-rich-list-header-renderer, ytd-horizontal-card-list-renderer, ytd-structured-description-content-renderer'
+      );
+      const contextText = context?.innerText || context?.textContent || '';
+      if (/chapter/i.test(contextText)) return el;
+    }
+    return null;
+  }
+
+  function chaptersDismissed() {
+    const videoId = getVideoId();
+    return Boolean(videoId) && chaptersDismissedFor === videoId;
+  }
+
+  function dismissNativePanels() {
+    const videoId = getVideoId();
+    if (!videoId) return;
+    chaptersDismissedFor = videoId;
+    nativeLatchVideoId = videoId;
+    if (chaptersExpectedVideoId === videoId) usingNativeChapters = true;
+  }
+
+  function panelIdFromEvent(event) {
+    const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
+    for (const node of path) {
+      const id = node?.getAttribute?.('target-id');
+      if (id) return id;
+    }
+    const host = event.target?.closest?.('ytd-engagement-panel-section-list-renderer');
+    return host?.getAttribute('target-id') || '';
+  }
+
+  function isClosableSidebarPanel(panelId) {
+    if (!panelId) return false;
+    if (MANAGED_PANEL_IDS.includes(panelId)) return true;
+    return /clip/i.test(panelId);
+  }
+
+  function eventClosesPanel(event) {
+    const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
+    const nodes = path.length ? path : [event.target];
+    for (const node of nodes) {
+      if (!node?.getAttribute) continue;
+      const label = `${node.getAttribute('aria-label') || ''} ${node.getAttribute('title') || ''}`.trim();
+      const icon = node.getAttribute('icon') || node.querySelector?.('yt-icon')?.getAttribute?.('icon') || '';
+      if (node.id === 'visibility-button' || /\bclose\b/i.test(label) || icon === 'close') return true;
+    }
+    return false;
+  }
+
+  function onEngagementPanelClick(event) {
+    if (!isClosableSidebarPanel(panelIdFromEvent(event))) return;
+    if (!eventClosesPanel(event)) return;
+    dismissNativePanels();
+  }
+
+  function expandChapterPanel(flexy, targetId) {
+    if (chaptersDismissed()) return;
+    sendYtCommand({
+      changeEngagementPanelVisibilityAction: {
+        targetId,
+        visibility: 'ENGAGEMENT_PANEL_VISIBILITY_EXPANDED',
+      },
+    });
+    const panel = findChapterPanel(targetId);
+    const detail = { targetId, visibility: 'ENGAGEMENT_PANEL_VISIBILITY_EXPANDED' };
+    try {
+      (panel || flexy).dispatchEvent(
+        new CustomEvent('yt-change-engagement-panel-visibility-action', {
+          bubbles: true,
+          composed: true,
+          detail,
+        })
+      );
+    } catch {
+      /* ignore */
+    }
+    if (!panel || chaptersDismissed()) return;
+    panel.setAttribute('visibility', 'ENGAGEMENT_PANEL_VISIBILITY_EXPANDED');
+    panel.removeAttribute('hidden');
+  }
+
+  function openNativeChaptersPanel(allowClick) {
+    if (chaptersDismissed()) return false;
+    if (isChaptersPanelOpen()) return true;
+    const flexy = currentWatchFlexy();
+    if (!flexy) return false;
+
+    sendYtCommand({
       signalServiceEndpoint: {
         signal: 'CLIENT_SIGNAL',
         actions: CHAPTER_PANEL_IDS.map((panelIdentifier) => ({
           showEngagementPanelEndpoint: { panelIdentifier },
         })),
       },
-    };
-    sendYtCommand(showCommand);
-    for (const targetId of CHAPTER_PANEL_IDS) {
-      sendYtCommand({
-        changeEngagementPanelVisibilityAction: {
-          targetId,
-          visibility: 'ENGAGEMENT_PANEL_VISIBILITY_EXPANDED',
-        },
-      });
-      const flexy = document.querySelector('ytd-watch-flexy');
-      try {
-        flexy?.dispatchEvent(
-          new CustomEvent('yt-change-engagement-panel-visibility-action', {
-            bubbles: true,
-            composed: true,
-            detail: { targetId, visibility: 'ENGAGEMENT_PANEL_VISIBILITY_EXPANDED' },
-          })
-        );
-      } catch {
-        /* ignore */
-      }
-      const panel = document.querySelector(
-        `ytd-engagement-panel-section-list-renderer[target-id="${targetId}"]`
-      );
-      if (panel) {
-        panel.setAttribute('visibility', 'ENGAGEMENT_PANEL_VISIBILITY_EXPANDED');
-        panel.removeAttribute('hidden');
-      }
-    }
+    });
+    for (const targetId of CHAPTER_PANEL_IDS) expandChapterPanel(flexy, targetId);
     if (isChaptersPanelOpen()) return true;
 
-    const viewAll = findViewAllChaptersButton();
-    if (viewAll) {
-      viewAll.click();
-      if (isChaptersPanelOpen()) return true;
+    const videoId = getVideoId();
+    if (allowClick && clickedOpenFor !== videoId) {
+      const viewChapters = findButtonByLabel(flexy, /^view chapters$/i);
+      const viewAll = findViewAllChaptersButton(flexy);
+      const button = viewChapters || viewAll;
+      if (button) {
+        clickedOpenFor = videoId;
+        button.click();
+        expandChapterPanel(flexy, TIMELINE_PANEL_ID);
+        for (const targetId of CHAPTER_PANEL_IDS) expandChapterPanel(flexy, targetId);
+      }
     }
     return isChaptersPanelOpen();
   }
 
-  async function openNativeChaptersPanelWithRetry(signal) {
-    for (let i = 0; i < 12; i++) {
-      if (openNativeChaptersPanel()) return true;
-      await sleep(250, signal);
+  async function pursueNativeChapters(videoId, signal) {
+    const marks = [0, 250, 600, 1200, 2000, 3000, 4500, 6500, 9000];
+    let elapsed = 0;
+    for (const mark of marks) {
+      if (mark > elapsed) await sleep(mark - elapsed, signal);
+      elapsed = mark;
+      if (getVideoId() !== videoId || chaptersDismissedFor === videoId) return chaptersDismissedFor === videoId;
+      const settled = navigationSettled(videoId);
+      const opened = openNativeChaptersPanel(settled);
+      if (chaptersDismissedFor === videoId) return true;
+      if (opened && watchDataReady(videoId)) {
+        await sleep(600, signal);
+        if (getVideoId() !== videoId) return false;
+        if (chaptersDismissedFor === videoId) return true;
+        if (isChaptersPanelOpen()) return true;
+      }
     }
     return isChaptersPanelOpen();
   }
 
-  async function shouldUseNativeChapters(signal) {
-    if (videoHasNativeChapters()) return true;
-    const immediate = getInitialData();
-    if (immediate && countNativeChapters(immediate) === 0) return false;
-    for (let i = 0; i < 6; i++) {
-      await sleep(150, signal);
-      if (videoHasNativeChapters()) return true;
-      const data = getInitialData();
-      if (data && countNativeChapters(data) === 0) return false;
-    }
-    return videoHasNativeChapters();
+  function noteNativeOpen(videoId) {
+    if (getVideoId() !== videoId || !isChaptersPanelOpen()) return false;
+    const already = nativeLatchVideoId === videoId;
+    usingNativeChapters = true;
+    nativeLatchVideoId = videoId;
+    chaptersExpectedVideoId = videoId;
+    hidePanel();
+    if (!already) console.info('[yt-comment-timestamps] using native chapters');
+    return true;
   }
 
   function parseCount(value) {
@@ -647,6 +803,45 @@
     return response.json();
   }
 
+  function loadWatchNext(videoId, signal) {
+    if (watchNextCache?.videoId === videoId) return watchNextCache.promise;
+    const promise = innertubeNext({ videoId, signal }).catch((error) => {
+      if (watchNextCache?.promise === promise) watchNextCache = null;
+      throw error;
+    });
+    watchNextCache = { videoId, promise };
+    return promise;
+  }
+
+  async function shouldUseNativeChapters(videoId, signal) {
+    const freshCount = () => {
+      const data = getInitialDataForVideo(videoId);
+      if (!data) return null;
+      return countNativeChapters(data);
+    };
+    if (freshCount() >= MIN_NATIVE_CHAPTERS) return true;
+
+    try {
+      const next = await loadWatchNext(videoId, signal);
+      if (getVideoId() !== videoId) return false;
+      if (countNativeChapters(next) >= MIN_NATIVE_CHAPTERS) return true;
+      if (next?.engagementPanels) return false;
+    } catch (error) {
+      if (error?.name === 'AbortError') throw error;
+      console.warn('[yt-comment-timestamps] chapter lookup failed', error);
+    }
+
+    for (let i = 0; i < 10; i++) {
+      if (freshCount() >= MIN_NATIVE_CHAPTERS) return true;
+      const flexy = currentWatchFlexy();
+      const rendered = flexy?.querySelectorAll('ytd-macro-markers-list-item-renderer').length || 0;
+      if (rendered >= MIN_NATIVE_CHAPTERS) return true;
+      if (freshCount() === 0) return false;
+      await sleep(200, signal);
+    }
+    return false;
+  }
+
   function extractCommentsPage(data) {
     const comments = [];
     const seen = new Set();
@@ -758,14 +953,14 @@
   }
 
   async function waitForCommentsToken(videoId, signal) {
-    const immediate = findCommentsContinuation(getInitialData());
+    const immediate = findCommentsContinuation(getInitialDataForVideo(videoId));
     if (immediate) return immediate;
     for (let i = 0; i < 8; i++) {
       await sleep(150, signal);
-      const token = findCommentsContinuation(getInitialData());
+      const token = findCommentsContinuation(getInitialDataForVideo(videoId));
       if (token) return token;
     }
-    const next = await innertubeNext({ videoId, signal });
+    const next = await loadWatchNext(videoId, signal);
     return findCommentsContinuation(next);
   }
 
@@ -1482,21 +1677,38 @@
     parsedYtcfg = null;
     commentStore = new Map();
     usingNativeChapters = false;
+    nativeLatchVideoId = null;
+    chaptersExpectedVideoId = null;
+    clickedOpenFor = null;
+    chaptersDismissedFor = null;
+    navigationStartedAt = performance.now();
+    pageDataSeqAtNav = pageDataSeq;
+    if (dataUpdatedForVideoId !== videoId) dataUpdatedForVideoId = null;
+    nativePursuitToken += 1;
+    nativePursuitActive = false;
+    if (watchNextCache?.videoId !== videoId) watchNextCache = null;
     hidePanel();
     console.info('[yt-comment-timestamps] scanning', videoId);
 
     try {
-      if (await shouldUseNativeChapters(signal)) {
-        const opened = await openNativeChaptersPanelWithRetry(signal);
-        if (opened) {
-          usingNativeChapters = true;
-          hidePanel();
-          console.info('[yt-comment-timestamps] using native chapters');
-          return;
+      if (await shouldUseNativeChapters(videoId, signal)) {
+        if (signal.aborted || getVideoId() !== videoId) return;
+        chaptersExpectedVideoId = videoId;
+        const pursuitToken = nativePursuitToken + 1;
+        nativePursuitToken = pursuitToken;
+        nativePursuitActive = true;
+        let opened = false;
+        try {
+          opened = await pursueNativeChapters(videoId, signal);
+        } finally {
+          if (nativePursuitToken === pursuitToken) nativePursuitActive = false;
         }
+        if (signal.aborted || getVideoId() !== videoId) return;
+        if (opened && noteNativeOpen(videoId)) return;
         console.info('[yt-comment-timestamps] native chapters not shown; scanning comments');
       }
 
+      if (signal.aborted || getVideoId() !== videoId) return;
       const comments = await fetchComments(
         videoId,
         (partial) => {
@@ -1520,9 +1732,18 @@
     }
   }
 
+  function onPageDataUpdated() {
+    pageDataSeq += 1;
+    const attr = document.querySelector('ytd-watch-flexy')?.getAttribute('video-id');
+    if (attr && attr === getVideoId()) dataUpdatedForVideoId = attr;
+    onNavigate();
+  }
+
   function onNavigate() {
     if (!isWatchPage()) {
       currentVideoId = null;
+      chaptersExpectedVideoId = null;
+      nativeLatchVideoId = null;
       abortController?.abort();
       removeHost();
       return;
@@ -1551,9 +1772,11 @@
     attributeFilter: ['dark', 'style', 'color-scheme'],
   });
 
+  document.addEventListener('click', onEngagementPanelClick, true);
   document.addEventListener('yt-navigate-finish', onNavigate);
-  document.addEventListener('yt-page-data-updated', onNavigate);
+  document.addEventListener('yt-page-data-updated', onPageDataUpdated);
   window.addEventListener('yt-navigate-finish', onNavigate);
+  window.addEventListener('yt-page-data-updated', onPageDataUpdated);
   window.addEventListener('popstate', onNavigate);
   setInterval(() => {
     try {
