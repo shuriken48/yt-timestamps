@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.3.10
+
+- Open the sidebar Description panel together with Chapters. Its top-right X closes that panel for the rest of the video and leaves Chapters open.
+
 ## 1.3.6
 
 - Show the native Chapters panel again, and hide it when its Close button is clicked.

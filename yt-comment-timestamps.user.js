@@ -1,11 +1,12 @@
 // ==UserScript==
 // @name         YouTube Comment Timestamps
-// @version      1.3.6
+// @version      1.3.10
 // @description  Open native YouTube chapters when they exist; otherwise merge timestamps from comments, with a refresh button for newly loaded comments.
 // @author       Alain Donais
 // @match        https://www.youtube.com/*
 // @match        https://m.youtube.com/*
 // @match        https://youtube.com/*
+// @icon         https://www.youtube.com/favicon.ico
 // @run-at       document-idle
 // @grant        none
 // @inject-into  content
@@ -44,6 +45,7 @@
   let nativeLatchVideoId = null;
   let chaptersExpectedVideoId = null;
   let chaptersDismissedFor = null;
+  let descriptionDismissedFor = null;
   let navigationStartedAt = 0;
   let dataUpdatedForVideoId = null;
   let pageDataSeq = 0;
@@ -239,6 +241,7 @@
     'engagement-panel-macro-markers-auto-chapters',
   ];
   const TIMELINE_PANEL_ID = 'engagement-panel-timeline-view-consolidated';
+  const DESCRIPTION_PANEL_ID = 'engagement-panel-structured-description';
   const MANAGED_PANEL_IDS = [...CHAPTER_PANEL_IDS, TIMELINE_PANEL_ID];
 
   function panelTag(renderer) {
@@ -357,6 +360,104 @@
     return /clip/i.test(panelId);
   }
 
+  function descriptionPanels() {
+    const all = [
+      ...document.querySelectorAll(
+        `ytd-engagement-panel-section-list-renderer[target-id="${DESCRIPTION_PANEL_ID}"]`
+      ),
+    ];
+    const side = all.filter((panel) => panel.closest('#panels, #secondary, #secondary-inner'));
+    return side.length ? side : all;
+  }
+
+  function descriptionDismissed() {
+    const videoId = getVideoId();
+    return Boolean(videoId) && descriptionDismissedFor === videoId;
+  }
+
+  function descriptionPanelLocked(panel) {
+    return panel.style.getPropertyValue('display') === 'none';
+  }
+
+  let descriptionShowBurst = 0;
+  let descriptionShownAt = 0;
+
+  // The card's data starts HIDDEN, and opening Chapters leaves it that way.
+  // The visibility attribute is what displays the card. Set it directly so the
+  // Polymer property stays untouched and Chapters is not closed in response.
+  function showDescriptionPanel() {
+    if (descriptionDismissed() || !isWatchPage()) return;
+    const now = performance.now();
+    if (now - descriptionShownAt < 50) {
+      descriptionShowBurst += 1;
+      if (descriptionShowBurst > 4) return;
+    } else {
+      descriptionShowBurst = 0;
+    }
+    descriptionShownAt = now;
+    for (const panel of descriptionPanels()) {
+      watchDescriptionPanel(panel);
+      panel.style.removeProperty('display');
+      panel.removeAttribute('hidden');
+      if (panel.getAttribute('visibility') !== 'ENGAGEMENT_PANEL_VISIBILITY_EXPANDED') {
+        panel.setAttribute('visibility', 'ENGAGEMENT_PANEL_VISIBILITY_EXPANDED');
+      }
+    }
+  }
+
+  // YouTube's hide command updates a different component, so the sidebar card
+  // stays up. Hide this element, and only after its own X.
+  function minimizeDescriptionPanel(panel) {
+    const targets =
+      panel?.getAttribute?.('target-id') === DESCRIPTION_PANEL_ID ? [panel] : descriptionPanels();
+    for (const target of targets) {
+      if (typeof target.hidePanel === 'function') {
+        try {
+          target.hidePanel();
+        } catch (error) {
+          /* The display lock below still removes the card. */
+        }
+      }
+      target.setAttribute('visibility', 'ENGAGEMENT_PANEL_VISIBILITY_HIDDEN');
+      target.setAttribute('hidden', '');
+      target.style.setProperty('display', 'none', 'important');
+    }
+  }
+
+  const descriptionWatchers = new WeakMap();
+
+  function watchDescriptionPanel(panel) {
+    if (descriptionWatchers.has(panel)) return;
+    const observer = new MutationObserver(() => {
+      if (descriptionDismissed()) return;
+      showDescriptionPanel();
+    });
+    observer.observe(panel, { attributes: true, attributeFilter: ['visibility', 'hidden', 'style'] });
+    descriptionWatchers.set(panel, observer);
+  }
+
+  function syncDescriptionPanel() {
+    if (!isWatchPage()) return;
+    if (!descriptionDismissed()) {
+      showDescriptionPanel();
+      return;
+    }
+    for (const panel of descriptionPanels()) {
+      if (descriptionPanelLocked(panel)) continue;
+      minimizeDescriptionPanel(panel);
+    }
+  }
+
+  function releaseDescriptionPanel() {
+    for (const panel of descriptionPanels()) {
+      panel.style.removeProperty('display');
+      panel.removeAttribute('hidden');
+      if (panel.getAttribute('visibility') === 'ENGAGEMENT_PANEL_VISIBILITY_HIDDEN') {
+        panel.removeAttribute('visibility');
+      }
+    }
+  }
+
   function hidePanelElement(panel) {
     if (!panel) return;
     panel.setAttribute('visibility', 'ENGAGEMENT_PANEL_VISIBILITY_HIDDEN');
@@ -391,6 +492,7 @@
       panel.removeAttribute('hidden');
       shown = true;
     }
+    syncDescriptionPanel();
     return shown;
   }
 
@@ -399,56 +501,88 @@
     return path.length ? path : [event.target];
   }
 
-  function clickClosesSidebarPanel(event) {
-    const nodes = eventPath(event);
-    let panelId = '';
-    let explicitClose = false;
-    let headerButton = false;
-    let inChip = false;
+  function clickedEngagementPanel(nodes) {
+    for (const node of nodes) {
+      if (node?.localName === 'ytd-engagement-panel-section-list-renderer') return node;
+    }
+    return null;
+  }
+
+  function isCloseControl(node) {
+    if (!node || node.nodeType !== 1) return false;
+    const label = `${node.getAttribute('aria-label') || ''} ${node.ariaLabel || ''} ${node.getAttribute('title') || ''}`;
+    const icons = `${node.getAttribute('icon') || ''} ${node.getAttribute('icon-name') || ''}`
+      .toLowerCase()
+      .split(/[\s,]+/)
+      .filter(Boolean);
+    return (
+      node.id === 'visibility-button' ||
+      node.id === 'close-button' ||
+      icons.some((icon) => icon === 'close' || icon.endsWith(':close')) ||
+      /\b(close|fermer)\b/i.test(label)
+    );
+  }
+
+  function isHeaderButton(node) {
+    if (!node || node.nodeType !== 1) return false;
+    const tag = node.localName || '';
+    return (
+      tag === 'button' ||
+      tag === 'yt-button-shape' ||
+      tag === 'ytd-button-renderer' ||
+      tag === 'yt-icon-button' ||
+      tag === 'tp-yt-paper-icon-button' ||
+      tag === 'yt-button-view-model' ||
+      tag === 'button-view-model'
+    );
+  }
+
+  function isDescriptionCloseTarget(node) {
+    if (!node || node.nodeType !== 1) return false;
+    const cls = typeof node.className === 'string' ? node.className : node.getAttribute('class') || '';
+    if (cls.includes('ytVideoTitleHeaderViewModelHeaderButton')) return true;
+    return isCloseControl(node);
+  }
+
+  function isDescriptionCloseClick(nodes) {
+    let sawClose = false;
     for (const node of nodes) {
       if (!node || node.nodeType !== 1) continue;
-      const tag = node.localName || '';
-      if (tag.includes('chip')) inChip = true;
-      const id = node.getAttribute('target-id') || '';
-      if (isClosableSidebarPanel(id)) panelId = id;
-      const label = `${node.getAttribute('aria-label') || ''} ${node.getAttribute('title') || ''}`;
-      const icon = node.getAttribute('icon') || '';
-      if (
-        node.id === 'visibility-button' ||
-        node.id === 'close-button' ||
-        icon === 'close' ||
-        /\b(close|fermer)\b/i.test(label)
-      ) {
-        explicitClose = true;
+      if (node.localName === 'ytd-engagement-panel-section-list-renderer') {
+        return sawClose && node.getAttribute('target-id') === DESCRIPTION_PANEL_ID;
       }
-      if (
-        tag === 'button' ||
-        tag === 'yt-button-shape' ||
-        tag === 'ytd-button-renderer' ||
-        tag === 'yt-icon-button' ||
-        tag === 'tp-yt-paper-icon-button'
-      ) {
-        headerButton = nodes.some((item) => item?.localName === 'ytd-engagement-panel-title-header-renderer');
-      }
+      if (isDescriptionCloseTarget(node)) sawClose = true;
     }
-    if (!panelId) {
-      panelId =
-        event.target?.closest?.('ytd-engagement-panel-section-list-renderer')?.getAttribute('target-id') ||
-        '';
-    }
-    if (!isClosableSidebarPanel(panelId)) return false;
-    if (explicitClose) return true;
-    return headerButton && !inChip;
+    return false;
   }
 
   function onEngagementPanelClick(event) {
-    if (!clickClosesSidebarPanel(event)) return;
-    const panel = event.target?.closest?.('ytd-engagement-panel-section-list-renderer');
+    const nodes = eventPath(event);
+    const panel = clickedEngagementPanel(nodes);
+    const panelId = panel?.getAttribute('target-id') || '';
+    if (!panelId) return;
+    const inChip = nodes.some((node) => node?.nodeType === 1 && (node.localName || '').includes('chip'));
+    const explicitClose = nodes.some(isCloseControl);
+    const headerButton =
+      nodes.some(isHeaderButton) &&
+      nodes.some((node) => node?.localName === 'ytd-engagement-panel-title-header-renderer');
+
+    // Only a real click on the Description panel's own X. Leave the panel
+    // alone until then so YouTube can show it.
+    if (event.isTrusted && isDescriptionCloseClick(nodes)) {
+      const videoId = getVideoId();
+      if (videoId) descriptionDismissedFor = videoId;
+      minimizeDescriptionPanel(panel);
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+
+    if (!isClosableSidebarPanel(panelId)) return;
+    if (!explicitClose && !(headerButton && !inChip)) return;
     dismissNativePanels();
     hideManagedPanels();
-    if (panel && !MANAGED_PANEL_IDS.includes(panel.getAttribute('target-id') || '')) {
-      hidePanelElement(panel);
-    }
+    if (!MANAGED_PANEL_IDS.includes(panelId)) hidePanelElement(panel);
     event.preventDefault();
     event.stopPropagation();
   }
@@ -1638,7 +1772,9 @@
     nativeLatchVideoId = null;
     chaptersExpectedVideoId = null;
     chaptersDismissedFor = null;
+    descriptionDismissedFor = null;
     releaseManagedPanels();
+    releaseDescriptionPanel();
     navigationStartedAt = performance.now();
     pageDataSeqAtNav = pageDataSeq;
     if (dataUpdatedForVideoId !== videoId) dataUpdatedForVideoId = null;
@@ -1739,6 +1875,7 @@
   setInterval(() => {
     try {
       onNavigate();
+      syncDescriptionPanel();
     } catch (error) {
       console.warn('[yt-comment-timestamps]', error);
     }
