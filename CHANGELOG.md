@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.3.11
+
+- Open the comment timestamps panel minimized, and add a close button that keeps it closed for that video.
+
 ## 1.3.10
 
 - Open the sidebar Description panel together with Chapters. Its top-right X closes that panel for the rest of the video and leaves Chapters open.

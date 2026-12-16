@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         YouTube Comment Timestamps
-// @version      1.3.10
+// @version      1.3.11
 // @description  Open native YouTube chapters when they exist; otherwise merge timestamps from comments, with a refresh button for newly loaded comments.
 // @author       Alain Donais
 // @match        https://www.youtube.com/*
@@ -46,6 +46,8 @@
   let chaptersExpectedVideoId = null;
   let chaptersDismissedFor = null;
   let descriptionDismissedFor = null;
+  let timestampsDismissedFor = null;
+  let timestampsCollapsed = true;
   let navigationStartedAt = 0;
   let dataUpdatedForVideoId = null;
   let pageDataSeq = 0;
@@ -1017,8 +1019,14 @@
     return added;
   }
 
+  function timestampsDismissed() {
+    const videoId = getVideoId();
+    return Boolean(videoId) && timestampsDismissedFor === videoId;
+  }
+
   function refreshPanelFromStore(videoId) {
     if (usingNativeChapters || getVideoId() !== videoId) return false;
+    if (timestampsDismissed()) return true;
     const lists = buildTimestampLists([...commentStore.values()]);
     if (!lists.length) {
       hidePanel();
@@ -1265,6 +1273,9 @@
       justify-content: space-between;
       gap: 12px;
       padding: 14px 16px 10px;
+    }
+    .card:has(.body[hidden]) .header {
+      padding-bottom: 14px;
     }
     .title-wrap {
       min-width: 0;
@@ -1555,6 +1566,10 @@
     return `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M17.65 6.35A7.96 7.96 0 0 0 12 4V1L7 6l5 5V7c2.76 0 5 2.24 5 5a5 5 0 0 1-8.9 3.1L6.24 16.5A8 8 0 0 0 20 12c0-2.21-.9-4.21-2.35-5.65zM6.35 17.65A7.96 7.96 0 0 0 12 20v3l5-5-5-5v3a5 5 0 0 1-5-5c0-1.02.3-1.96.82-2.75L6.24 7.5A7.96 7.96 0 0 0 4 12c0 2.21.9 4.21 2.35 5.65z"/></svg>`;
   }
 
+  function closeIcon() {
+    return `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>`;
+  }
+
   function renderShell(host, { title, meta, bodyHtml, collapsed = false, showCopy = false }) {
     const shadow = host.shadowRoot;
     shadow.innerHTML = `
@@ -1570,8 +1585,11 @@
               ${refreshIcon()}
             </button>
             <button class="copy ${showCopy ? '' : 'hidden'}" type="button">Copy</button>
-            <button class="icon toggle" type="button" aria-label="Toggle timestamp list" title="Toggle">
+            <button class="icon toggle" type="button" aria-label="${collapsed ? 'Expand timestamp list' : 'Minimize timestamp list'}" title="${collapsed ? 'Expand' : 'Minimize'}">
               <svg viewBox="0 0 24 24"><path d="${collapsed ? 'M7 10l5 5 5-5' : 'M7 14l5-5 5 5'}"/></svg>
+            </button>
+            <button class="icon close" type="button" aria-label="Close timestamps" title="Close">
+              ${closeIcon()}
             </button>
           </div>
         </div>
@@ -1587,10 +1605,13 @@
     const body = host.shadowRoot.querySelector('.body');
     toggle?.addEventListener('click', () => {
       const hidden = body.hasAttribute('hidden');
+      timestampsCollapsed = !hidden;
       if (hidden) body.removeAttribute('hidden');
       else body.setAttribute('hidden', '');
       const path = toggle.querySelector('path');
       if (path) path.setAttribute('d', hidden ? 'M7 14l5-5 5 5' : 'M7 10l5 5 5-5');
+      toggle.setAttribute('aria-label', hidden ? 'Minimize timestamp list' : 'Expand timestamp list');
+      toggle.title = hidden ? 'Minimize' : 'Expand';
     });
   }
 
@@ -1605,7 +1626,6 @@
     panelVisible = true;
     const previousFilter = host.shadowRoot?.querySelector('.filter')?.value || '';
     const previousScroll = host.shadowRoot?.querySelector('.list')?.scrollTop || 0;
-    const wasCollapsed = host.shadowRoot?.querySelector('.body')?.hasAttribute('hidden') || false;
     const useHours = merged.entries.some((item) => item.seconds >= 3600);
     const sourceHref = merged.primary?.id
       ? `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}&lc=${encodeURIComponent(merged.primary.id)}`
@@ -1641,7 +1661,7 @@
         <input class="filter" type="search" placeholder="Filter timestamps" spellcheck="false">
         <div class="list">${rows}</div>
       `,
-      collapsed: wasCollapsed,
+      collapsed: timestampsCollapsed,
       showCopy: true,
     });
 
@@ -1703,6 +1723,12 @@
       setTimeout(() => {
         button.textContent = original;
       }, 1400);
+    });
+
+    host.shadowRoot.querySelector('.close')?.addEventListener('click', () => {
+      const id = getVideoId();
+      if (id) timestampsDismissedFor = id;
+      hidePanel();
     });
 
     bindToggle(host);
@@ -1773,6 +1799,8 @@
     chaptersExpectedVideoId = null;
     chaptersDismissedFor = null;
     descriptionDismissedFor = null;
+    timestampsDismissedFor = null;
+    timestampsCollapsed = true;
     releaseManagedPanels();
     releaseDescriptionPanel();
     navigationStartedAt = performance.now();
