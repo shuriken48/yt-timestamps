@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.3.12
+
+- Leave the Transcript panel closed unless YouTube opens it, and keep it closed after its X. Open the Description panel only while Chapters are open.
+
 ## 1.3.11
 
 - Open the comment timestamps panel minimized, and add a close button that keeps it closed for that video.

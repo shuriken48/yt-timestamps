@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         YouTube Comment Timestamps
-// @version      1.3.11
+// @version      1.3.12
 // @description  Open native YouTube chapters when they exist; otherwise merge timestamps from comments, with a refresh button for newly loaded comments.
 // @author       Alain Donais
 // @match        https://www.youtube.com/*
@@ -46,6 +46,7 @@
   let chaptersExpectedVideoId = null;
   let chaptersDismissedFor = null;
   let descriptionDismissedFor = null;
+  let transcriptDismissedFor = null;
   let timestampsDismissedFor = null;
   let timestampsCollapsed = true;
   let navigationStartedAt = 0;
@@ -244,6 +245,7 @@
   ];
   const TIMELINE_PANEL_ID = 'engagement-panel-timeline-view-consolidated';
   const DESCRIPTION_PANEL_ID = 'engagement-panel-structured-description';
+  const TRANSCRIPT_PANEL_ID = 'engagement-panel-searchable-transcript';
   const MANAGED_PANEL_IDS = [...CHAPTER_PANEL_IDS, TIMELINE_PANEL_ID];
 
   function panelTag(renderer) {
@@ -384,11 +386,15 @@
   let descriptionShowBurst = 0;
   let descriptionShownAt = 0;
 
-  // The card's data starts HIDDEN, and opening Chapters leaves it that way.
-  // The visibility attribute is what displays the card. Set it directly so the
-  // Polymer property stays untouched and Chapters is not closed in response.
+  function descriptionWanted() {
+    return isWatchPage() && !descriptionDismissed() && (usingNativeChapters || nativePursuitActive);
+  }
+
+  // The card's data starts HIDDEN. Open it only while native Chapters are in
+  // use. The visibility attribute is what displays the card; leaving the
+  // Polymer property alone keeps Chapters from closing in response.
   function showDescriptionPanel() {
-    if (descriptionDismissed() || !isWatchPage()) return;
+    if (!descriptionWanted()) return;
     const now = performance.now();
     if (now - descriptionShownAt < 50) {
       descriptionShowBurst += 1;
@@ -431,7 +437,7 @@
   function watchDescriptionPanel(panel) {
     if (descriptionWatchers.has(panel)) return;
     const observer = new MutationObserver(() => {
-      if (descriptionDismissed()) return;
+      if (!descriptionWanted()) return;
       showDescriptionPanel();
     });
     observer.observe(panel, { attributes: true, attributeFilter: ['visibility', 'hidden', 'style'] });
@@ -440,10 +446,11 @@
 
   function syncDescriptionPanel() {
     if (!isWatchPage()) return;
-    if (!descriptionDismissed()) {
+    if (descriptionWanted()) {
       showDescriptionPanel();
       return;
     }
+    if (!descriptionDismissed()) return;
     for (const panel of descriptionPanels()) {
       if (descriptionPanelLocked(panel)) continue;
       minimizeDescriptionPanel(panel);
@@ -452,12 +459,70 @@
 
   function releaseDescriptionPanel() {
     for (const panel of descriptionPanels()) {
+      if (!descriptionPanelLocked(panel)) continue;
       panel.style.removeProperty('display');
       panel.removeAttribute('hidden');
-      if (panel.getAttribute('visibility') === 'ENGAGEMENT_PANEL_VISIBILITY_HIDDEN') {
-        panel.removeAttribute('visibility');
-      }
     }
+  }
+
+  function transcriptDismissed() {
+    const videoId = getVideoId();
+    return Boolean(videoId) && transcriptDismissedFor === videoId;
+  }
+
+  function transcriptPanels() {
+    return [
+      ...document.querySelectorAll(
+        `ytd-engagement-panel-section-list-renderer[target-id="${TRANSCRIPT_PANEL_ID}"]`
+      ),
+    ];
+  }
+
+  function hideTranscriptPanel(panel) {
+    const targets =
+      panel?.getAttribute?.('target-id') === TRANSCRIPT_PANEL_ID ? [panel] : transcriptPanels();
+    for (const target of targets) {
+      if (typeof target.hidePanel === 'function') {
+        try {
+          target.hidePanel();
+        } catch (error) {
+          /* The display lock below still removes the card. */
+        }
+      }
+      target.setAttribute('visibility', 'ENGAGEMENT_PANEL_VISIBILITY_HIDDEN');
+      target.setAttribute('hidden', '');
+      target.style.setProperty('display', 'none', 'important');
+    }
+  }
+
+  function syncTranscriptPanel() {
+    if (!transcriptDismissed()) return;
+    for (const panel of transcriptPanels()) {
+      if (panel.style.getPropertyValue('display') === 'none') continue;
+      hideTranscriptPanel(panel);
+    }
+  }
+
+  function releaseTranscriptPanel() {
+    for (const panel of transcriptPanels()) {
+      if (panel.style.getPropertyValue('display') !== 'none') continue;
+      panel.style.removeProperty('display');
+      panel.removeAttribute('hidden');
+    }
+  }
+
+  function isTranscriptCloseClick(nodes) {
+    let sawClose = false;
+    for (const node of nodes) {
+      if (!node || node.nodeType !== 1) continue;
+      if (node.localName === 'ytd-engagement-panel-section-list-renderer') {
+        const id = node.getAttribute('target-id') || '';
+        if (id === TRANSCRIPT_PANEL_ID) return sawClose;
+        return false;
+      }
+      if (isCloseControl(node)) sawClose = true;
+    }
+    return false;
   }
 
   function hidePanelElement(panel) {
@@ -568,6 +633,15 @@
     const headerButton =
       nodes.some(isHeaderButton) &&
       nodes.some((node) => node?.localName === 'ytd-engagement-panel-title-header-renderer');
+
+    if (event.isTrusted && isTranscriptCloseClick(nodes)) {
+      const videoId = getVideoId();
+      if (videoId) transcriptDismissedFor = videoId;
+      hideTranscriptPanel(panel);
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
 
     // Only a real click on the Description panel's own X. Leave the panel
     // alone until then so YouTube can show it.
@@ -1799,10 +1873,12 @@
     chaptersExpectedVideoId = null;
     chaptersDismissedFor = null;
     descriptionDismissedFor = null;
+    transcriptDismissedFor = null;
     timestampsDismissedFor = null;
     timestampsCollapsed = true;
     releaseManagedPanels();
     releaseDescriptionPanel();
+    releaseTranscriptPanel();
     navigationStartedAt = performance.now();
     pageDataSeqAtNav = pageDataSeq;
     if (dataUpdatedForVideoId !== videoId) dataUpdatedForVideoId = null;
@@ -1904,6 +1980,7 @@
     try {
       onNavigate();
       syncDescriptionPanel();
+      syncTranscriptPanel();
     } catch (error) {
       console.warn('[yt-comment-timestamps]', error);
     }
