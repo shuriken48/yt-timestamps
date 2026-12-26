@@ -1,6 +1,7 @@
 // ==UserScript==
 // @name         YouTube Comment Timestamps
-// @version      1.3.12
+// @namespace    yt-timestamps
+// @version      1.3.13
 // @description  Open native YouTube chapters when they exist; otherwise merge timestamps from comments, with a refresh button for newly loaded comments.
 // @match        https://www.youtube.com/*
 // @match        https://m.youtube.com/*
@@ -1315,7 +1316,7 @@
     }
     :host([data-theme="light"]) { color-scheme: light; }
     :host([data-theme="dark"]) { color-scheme: dark; }
-    :host([hidden]) { display: none; }
+    :host([hidden]) { display: none !important; }
     :host([data-placement="float"]) {
       position: fixed;
       top: 72px;
@@ -1330,6 +1331,12 @@
       margin: 0 0 12px;
       flex: 0 0 auto;
       pointer-events: auto;
+      box-sizing: border-box;
+    }
+    :host([data-placement="sidebar"][data-expanded]) {
+      height: var(--ytct-pane-height, calc(100vh - 80px));
+      display: flex;
+      flex-direction: column;
     }
     .card {
       pointer-events: auto;
@@ -1338,6 +1345,17 @@
       border-radius: 12px;
       background: var(--ytct-bg);
       overflow: hidden;
+      box-sizing: border-box;
+    }
+    :host([data-placement="sidebar"][data-expanded]) .card {
+      flex: 1 1 auto;
+      min-height: 0;
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+    }
+    :host([data-placement="sidebar"][data-expanded]) .header {
+      flex: 0 0 auto;
     }
     :host([data-placement="float"]) .card {
       box-shadow: 0 8px 28px rgba(0,0,0,.45);
@@ -1429,8 +1447,14 @@
     .body {
       padding: 0 10px 12px;
     }
+    :host([data-placement="sidebar"][data-expanded]) .body {
+      flex: 1 1 auto;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+    }
     .body[hidden] {
-      display: none;
+      display: none !important;
     }
     .filter {
       width: 100%;
@@ -1456,6 +1480,14 @@
       max-height: min(420px, 52vh);
       overflow: auto;
       padding-right: 2px;
+    }
+    :host([data-placement="sidebar"][data-expanded]) .filter {
+      flex: 0 0 auto;
+    }
+    :host([data-placement="sidebar"][data-expanded]) .list {
+      flex: 1 1 auto;
+      min-height: 0;
+      max-height: none !important;
     }
     .row {
       display: grid;
@@ -1600,6 +1632,8 @@
     applyTheme(host);
     if (!isWatchPage() || document.fullscreenElement || !panelVisible) {
       host.setAttribute('hidden', '');
+      host.removeAttribute('data-expanded');
+      host.style.removeProperty('--ytct-pane-height');
       return;
     }
     host.removeAttribute('hidden');
@@ -1616,12 +1650,35 @@
       } else if (host.parentElement !== sidebar || sidebar.firstElementChild !== host) {
         sidebar.prepend(host);
       }
+      fitSidebarPanel(host);
       return;
     }
 
     host.dataset.placement = 'float';
+    host.removeAttribute('data-expanded');
+    host.style.removeProperty('--ytct-pane-height');
     const target = document.body || document.documentElement;
     if (target && host.parentElement !== target) target.appendChild(host);
+  }
+
+  function fitSidebarPanel(host) {
+    const expanded = host.dataset.placement === 'sidebar'
+      && !timestampsCollapsed
+      && !host.hasAttribute('hidden')
+      && window.innerWidth > 700;
+    if (expanded) host.setAttribute('data-expanded', '');
+    else host.removeAttribute('data-expanded');
+    if (!expanded) {
+      host.style.removeProperty('--ytct-pane-height');
+      return;
+    }
+    // Document offset stays stable while the page scrolls. Near the masthead,
+    // fill down to the bottom of the window. Lower on the page (theater),
+    // still use one screen so the column fills once it scrolls into view.
+    const topInPage = host.getBoundingClientRect().top + window.scrollY;
+    const origin = topInPage > 0 && topInPage < 240 ? topInPage : 56;
+    const height = Math.max(320, Math.round(window.innerHeight - origin - 16));
+    host.style.setProperty('--ytct-pane-height', `${height}px`);
   }
 
   function hidePanel() {
@@ -1632,7 +1689,10 @@
       cancelAnimationFrame(timeRaf);
       timeRaf = 0;
     }
-    hostEl?.setAttribute('hidden', '');
+    if (!hostEl) return;
+    hostEl.setAttribute('hidden', '');
+    hostEl.removeAttribute('data-expanded');
+    hostEl.style.removeProperty('--ytct-pane-height');
   }
 
   function removeHost() {
@@ -1698,6 +1758,7 @@
       if (path) path.setAttribute('d', hidden ? 'M7 14l5-5 5 5' : 'M7 10l5 5 5-5');
       toggle.setAttribute('aria-label', hidden ? 'Minimize timestamp list' : 'Expand timestamp list');
       toggle.title = hidden ? 'Minimize' : 'Expand';
+      fitSidebarPanel(host);
     });
   }
 
@@ -1974,6 +2035,9 @@
 
   document.addEventListener('fullscreenchange', () => {
     if (hostEl) mountHost(hostEl);
+  });
+  window.addEventListener('resize', () => {
+    if (hostEl) fitSidebarPanel(hostEl);
   });
   new MutationObserver(() => {
     if (hostEl) applyTheme(hostEl);

@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.3.13
+
+- Make the expanded comment timestamps panel fill the height of the right column on a wide window. The list scrolls inside it.
+- Set `@namespace` to `yt-timestamps`.
+
 ## 1.3.12
 
 - Leave the Transcript panel closed unless YouTube opens it, and keep it closed after its X. Open the Description panel only while Chapters are open.
