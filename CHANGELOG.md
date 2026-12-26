@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.3.14
+
+- Remove the personal copyright line and idea credit from the userscript.
+
 ## 1.3.13
 
 - Make the expanded comment timestamps panel fill the height of the right column on a wide window. The list scrolls inside it.

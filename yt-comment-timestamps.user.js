@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Comment Timestamps
 // @namespace    yt-timestamps
-// @version      1.3.13
+// @version      1.3.14
 // @description  Open native YouTube chapters when they exist; otherwise merge timestamps from comments, with a refresh button for newly loaded comments.
 // @match        https://www.youtube.com/*
 // @match        https://m.youtube.com/*
@@ -10,7 +10,6 @@
 // @run-at       document-idle
 // @inject-into  content
 // @noframes
-// @copyright    2026 Alain Donais
 // @author       shuriken48
 // @license      MIT
 // @supportURL   https://github.com/shuriken48/yt-timestamps/issues
@@ -27,7 +26,6 @@
 // @connect      youtube.com
 // ==/UserScript==
 
-// Idea and functionality: Alain Donais
 // Implementation: Created with Grok Build (xAI)
 
 
