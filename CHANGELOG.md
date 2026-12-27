@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.3.16
+
+- Keep the comment timestamps panel closed after its X. Keep a closed Chapters panel from being opened again.
+
+## 1.3.15
+
+- Keep the comment timestamps panel closed after its X. Stop rebuilding the right column while that panel is open.
+
 ## 1.3.14
 
 - Remove the personal copyright line and idea credit from the userscript.

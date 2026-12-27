@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Comment Timestamps
 // @namespace    yt-timestamps
-// @version      1.3.14
+// @version      1.3.16
 // @description  Open native YouTube chapters when they exist; otherwise merge timestamps from comments, with a refresh button for newly loaded comments.
 // @match        https://www.youtube.com/*
 // @match        https://m.youtube.com/*
@@ -31,6 +31,13 @@
 
 (function () {
   'use strict';
+
+  const INSTANCE = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  document.documentElement.dataset.ytctInstance = INSTANCE;
+
+  function isCurrentInstance() {
+    return document.documentElement.dataset.ytctInstance === INSTANCE;
+  }
 
   const HOST_ID = 'yt-comment-timestamps-host';
   const MIN_TIMESTAMPS = 2;
@@ -66,6 +73,8 @@
   let pageDataSeqAtNav = 0;
   let nativePursuitActive = false;
   let nativePursuitToken = 0;
+  let progressRenderTimer = 0;
+  let mountFrame = 0;
 
   const LINE_RE = /^\s*[[({]?((?:\d{1,2}:)?\d{1,2}:\d{2})[\])}]?\s*(?:[-–—:|·•.]\s*)?(.*)$/;
   const GLOBAL_TIME_RE = /(?:^|[\s[({])((?:\d{1,2}:)?\d{1,2}:\d{2})(?=$|[\s\])},.;\-–—:|])/g;
@@ -398,7 +407,10 @@
   let descriptionShownAt = 0;
 
   function descriptionWanted() {
-    return isWatchPage() && !descriptionDismissed() && (usingNativeChapters || nativePursuitActive);
+    return isWatchPage()
+      && !descriptionDismissed()
+      && !chaptersDismissed()
+      && (usingNativeChapters || nativePursuitActive);
   }
 
   // The card's data starts HIDDEN. Open it only while native Chapters are in
@@ -551,6 +563,11 @@
     }
   }
 
+  function syncDismissedChapters() {
+    if (!chaptersDismissed()) return;
+    hideManagedPanels();
+  }
+
   function releaseManagedPanels() {
     const panels = document.querySelectorAll('ytd-engagement-panel-section-list-renderer[target-id]');
     for (const panel of panels) {
@@ -636,6 +653,7 @@
 
   function onEngagementPanelClick(event) {
     const nodes = eventPath(event);
+    if (nodes.some((node) => node?.id === HOST_ID)) return;
     const panel = clickedEngagementPanel(nodes);
     const panelId = panel?.getAttribute('target-id') || '';
     if (!panelId) return;
@@ -1104,14 +1122,57 @@
     return added;
   }
 
+  function activeVideoId() {
+    return getVideoId()
+      || currentVideoId
+      || document.querySelector('ytd-watch-flexy')?.getAttribute('video-id')
+      || '';
+  }
+
   function timestampsDismissed() {
-    const videoId = getVideoId();
-    return Boolean(videoId) && timestampsDismissedFor === videoId;
+    const videoId = activeVideoId();
+    if (!videoId) return false;
+    return timestampsDismissedFor === videoId
+      || document.documentElement.getAttribute('data-ytct-dismissed') === videoId;
+  }
+
+  function dismissTimestamps() {
+    const videoId = activeVideoId();
+    if (videoId) {
+      timestampsDismissedFor = videoId;
+      document.documentElement.setAttribute('data-ytct-dismissed', videoId);
+    }
+    abortController?.abort();
+    hidePanel();
+  }
+
+  function enforceTimestampsClosed() {
+    if (!timestampsDismissed()) return;
+    panelVisible = false;
+    if (!hostEl) return;
+    if (!hostEl.hasAttribute('hidden')) hostEl.setAttribute('hidden', '');
+    if (hostEl.hasAttribute('data-expanded')) hostEl.removeAttribute('data-expanded');
+    if (hostEl.style.getPropertyValue('--ytct-pane-height')) {
+      hostEl.style.removeProperty('--ytct-pane-height');
+    }
+  }
+
+  function scheduleProgressRender(videoId) {
+    if (timestampsDismissed()) return;
+    if (progressRenderTimer) return;
+    progressRenderTimer = setTimeout(() => {
+      progressRenderTimer = 0;
+      if (getVideoId() === videoId && !timestampsDismissed()) refreshPanelFromStore(videoId);
+    }, 500);
   }
 
   function refreshPanelFromStore(videoId) {
+    if (!isCurrentInstance()) return false;
+    if (timestampsDismissed()) {
+      enforceTimestampsClosed();
+      return true;
+    }
     if (usingNativeChapters || getVideoId() !== videoId) return false;
-    if (timestampsDismissed()) return true;
     const lists = buildTimestampLists([...commentStore.values()]);
     if (!lists.length) {
       hidePanel();
@@ -1600,11 +1661,15 @@
   function ensureHost() {
     if (hostEl) return hostEl;
     hostEl = document.getElementById(HOST_ID);
-    if (hostEl) return hostEl;
+    if (hostEl?.shadowRoot) {
+      bindPersistentControls(hostEl);
+      return hostEl;
+    }
     hostEl = document.createElement('div');
     hostEl.id = HOST_ID;
     hostEl.attachShadow({ mode: 'open' });
     applyTheme(hostEl);
+    bindPersistentControls(hostEl);
     return hostEl;
   }
 
@@ -1627,6 +1692,11 @@
   }
 
   function mountHost(host) {
+    if (!isCurrentInstance()) return;
+    if (timestampsDismissed()) {
+      enforceTimestampsClosed();
+      return;
+    }
     applyTheme(host);
     if (!isWatchPage() || document.fullscreenElement || !panelVisible) {
       host.setAttribute('hidden', '');
@@ -1659,7 +1729,7 @@
     if (target && host.parentElement !== target) target.appendChild(host);
   }
 
-  function fitSidebarPanel(host) {
+  function fitSidebarPanel(host, { force = false } = {}) {
     const expanded = host.dataset.placement === 'sidebar'
       && !timestampsCollapsed
       && !host.hasAttribute('hidden')
@@ -1670,19 +1740,45 @@
       host.style.removeProperty('--ytct-pane-height');
       return;
     }
+    if (!force && host.style.getPropertyValue('--ytct-pane-height')) return;
     // Document offset stays stable while the page scrolls. Near the masthead,
     // fill down to the bottom of the window. Lower on the page (theater),
     // still use one screen so the column fills once it scrolls into view.
     const topInPage = host.getBoundingClientRect().top + window.scrollY;
     const origin = topInPage > 0 && topInPage < 240 ? topInPage : 56;
     const height = Math.max(320, Math.round(window.innerHeight - origin - 16));
-    host.style.setProperty('--ytct-pane-height', `${height}px`);
+    const next = `${height}px`;
+    if (host.style.getPropertyValue('--ytct-pane-height') !== next) {
+      host.style.setProperty('--ytct-pane-height', next);
+    }
+  }
+
+  function hostPlacementOk(host) {
+    if (!host.isConnected) return false;
+    const parent = host.parentElement;
+    if (!parent) return false;
+    if (parent.id === 'secondary-inner' || parent.id === 'secondary' || parent.id === 'related') return true;
+    if (findSidebarTarget()) return false;
+    return parent === (document.body || document.documentElement);
+  }
+
+  function scheduleMount() {
+    if (mountFrame) return;
+    mountFrame = requestAnimationFrame(() => {
+      mountFrame = 0;
+      if (!hostEl || !panelVisible) return;
+      if (!hostPlacementOk(hostEl)) mountHost(hostEl);
+    });
   }
 
   function hidePanel() {
     panelVisible = false;
     panelState = null;
     lastActiveIndex = -1;
+    if (progressRenderTimer) {
+      clearTimeout(progressRenderTimer);
+      progressRenderTimer = 0;
+    }
     if (timeRaf) {
       cancelAnimationFrame(timeRaf);
       timeRaf = 0;
@@ -1744,10 +1840,36 @@
 
 
 
-  function bindToggle(host) {
-    const toggle = host.shadowRoot.querySelector('.toggle');
-    const body = host.shadowRoot.querySelector('.body');
-    toggle?.addEventListener('click', () => {
+  function controlFromEvent(event, className) {
+    const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
+    const nodes = path.length ? path : [event.target];
+    for (const node of nodes) {
+      if (node?.nodeType === 1 && node.classList?.contains(className)) return node;
+    }
+    return null;
+  }
+
+  function bindPersistentControls(host) {
+    const shadow = host.shadowRoot;
+    if (!shadow || shadow.__ytctBound === '2') return;
+    shadow.__ytctBound = '2';
+    shadow.addEventListener('pointerdown', (event) => {
+      if (!controlFromEvent(event, 'close')) return;
+      event.preventDefault();
+      event.stopPropagation();
+      dismissTimestamps();
+    }, true);
+    shadow.addEventListener('click', (event) => {
+      if (controlFromEvent(event, 'close')) {
+        event.preventDefault();
+        event.stopPropagation();
+        dismissTimestamps();
+        return;
+      }
+      const toggle = controlFromEvent(event, 'toggle');
+      if (!toggle) return;
+      const body = shadow.querySelector('.body');
+      if (!body) return;
       const hidden = body.hasAttribute('hidden');
       timestampsCollapsed = !hidden;
       if (hidden) body.removeAttribute('hidden');
@@ -1756,7 +1878,7 @@
       if (path) path.setAttribute('d', hidden ? 'M7 14l5-5 5 5' : 'M7 10l5 5 5-5');
       toggle.setAttribute('aria-label', hidden ? 'Minimize timestamp list' : 'Expand timestamp list');
       toggle.title = hidden ? 'Minimize' : 'Expand';
-      fitSidebarPanel(host);
+      fitSidebarPanel(host, { force: true });
     });
   }
 
@@ -1768,6 +1890,10 @@
   }
 
   function renderList(host, merged, videoId) {
+    if (!isCurrentInstance() || timestampsDismissed()) {
+      enforceTimestampsClosed();
+      return;
+    }
     panelVisible = true;
     const previousFilter = host.shadowRoot?.querySelector('.filter')?.value || '';
     const previousScroll = host.shadowRoot?.querySelector('.list')?.scrollTop || 0;
@@ -1870,13 +1996,7 @@
       }, 1400);
     });
 
-    host.shadowRoot.querySelector('.close')?.addEventListener('click', () => {
-      const id = getVideoId();
-      if (id) timestampsDismissedFor = id;
-      hidePanel();
-    });
-
-    bindToggle(host);
+    bindPersistentControls(host);
     panelState = { merged, useHours, host, signature: panelState?.signature || '' };
     startTimeTracking();
   }
@@ -1932,6 +2052,11 @@
   }
 
   async function runForVideo(videoId) {
+    const stayClosed = timestampsDismissedFor === videoId
+      || document.documentElement.getAttribute('data-ytct-dismissed') === videoId;
+    const keepChaptersClosed = chaptersDismissedFor === videoId;
+    const keepDescriptionClosed = descriptionDismissedFor === videoId;
+    const keepTranscriptClosed = transcriptDismissedFor === videoId;
     abortController?.abort();
     abortController = new AbortController();
     const { signal } = abortController;
@@ -1942,12 +2067,15 @@
     usingNativeChapters = false;
     nativeLatchVideoId = null;
     chaptersExpectedVideoId = null;
-    chaptersDismissedFor = null;
-    descriptionDismissedFor = null;
-    transcriptDismissedFor = null;
-    timestampsDismissedFor = null;
+    chaptersDismissedFor = keepChaptersClosed ? videoId : null;
+    descriptionDismissedFor = keepDescriptionClosed ? videoId : null;
+    transcriptDismissedFor = keepTranscriptClosed ? videoId : null;
+    timestampsDismissedFor = stayClosed ? videoId : null;
+    if (!stayClosed && document.documentElement.getAttribute('data-ytct-dismissed') !== videoId) {
+      document.documentElement.removeAttribute('data-ytct-dismissed');
+    }
     timestampsCollapsed = true;
-    releaseManagedPanels();
+    if (!keepChaptersClosed) releaseManagedPanels();
     releaseDescriptionPanel();
     releaseTranscriptPanel();
     navigationStartedAt = performance.now();
@@ -1957,6 +2085,10 @@
     nativePursuitActive = false;
     if (watchNextCache?.videoId !== videoId) watchNextCache = null;
     hidePanel();
+    if (stayClosed) {
+      enforceTimestampsClosed();
+      return;
+    }
     console.info('[yt-comment-timestamps] scanning', videoId);
 
     try {
@@ -1982,18 +2114,25 @@
         videoId,
         (partial) => {
           ingestComments(partial);
-          refreshPanelFromStore(videoId);
+          scheduleProgressRender(videoId);
         },
         signal
       );
       ingestComments(comments);
       ingestComments(scrapeDomComments());
+      if (progressRenderTimer) {
+        clearTimeout(progressRenderTimer);
+        progressRenderTimer = 0;
+      }
       const found = refreshPanelFromStore(videoId);
       if (!found) {
         console.info('[yt-comment-timestamps] no timestamp comments');
       }
     } catch (error) {
-      if (error?.name === 'AbortError') return;
+      if (signal.aborted || error?.name === 'AbortError' || timestampsDismissed()) {
+        enforceTimestampsClosed();
+        return;
+      }
       console.warn('[yt-comment-timestamps]', error);
       ingestComments(scrapeDomComments());
       const found = refreshPanelFromStore(videoId);
@@ -2009,7 +2148,10 @@
   }
 
   function onNavigate() {
+    if (!isCurrentInstance()) return;
     if (!isWatchPage()) {
+      const flexyId = document.querySelector('ytd-watch-flexy')?.getAttribute('video-id');
+      if (flexyId && currentVideoId && flexyId === currentVideoId) return;
       currentVideoId = null;
       chaptersExpectedVideoId = null;
       nativeLatchVideoId = null;
@@ -2019,7 +2161,7 @@
     }
     const videoId = getVideoId();
     if (!videoId || videoId === currentVideoId) {
-      if (hostEl) mountHost(hostEl);
+      if (hostEl && panelVisible) scheduleMount();
       return;
     }
     currentVideoId = videoId;
@@ -2027,7 +2169,12 @@
   }
 
   const remountObserver = new MutationObserver(() => {
-    if (hostEl) mountHost(hostEl);
+    if (!isCurrentInstance()) return;
+    if (timestampsDismissed()) {
+      enforceTimestampsClosed();
+      return;
+    }
+    if (hostEl && panelVisible) scheduleMount();
   });
   remountObserver.observe(document.documentElement, { childList: true, subtree: true });
 
@@ -2035,7 +2182,7 @@
     if (hostEl) mountHost(hostEl);
   });
   window.addEventListener('resize', () => {
-    if (hostEl) fitSidebarPanel(hostEl);
+    if (hostEl) fitSidebarPanel(hostEl, { force: true });
   });
   new MutationObserver(() => {
     if (hostEl) applyTheme(hostEl);
@@ -2051,8 +2198,11 @@
   window.addEventListener('yt-page-data-updated', onPageDataUpdated);
   window.addEventListener('popstate', onNavigate);
   setInterval(() => {
+    if (!isCurrentInstance()) return;
     try {
       onNavigate();
+      enforceTimestampsClosed();
+      syncDismissedChapters();
       syncDescriptionPanel();
       syncTranscriptPanel();
     } catch (error) {

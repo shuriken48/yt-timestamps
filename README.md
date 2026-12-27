@@ -6,7 +6,7 @@ If YouTube already has a real **Chapters** list, the script opens that panel on 
 
 Otherwise it collects timestamps from comments (including comments with only one time), merges them, and shows a panel at the top of the related-videos column. The panel opens minimized. Click a row to seek. After you load more comments, use the refresh button to add newly visible times. The panel stays hidden until at least two unique times are found, and its X closes it for the rest of that video.
 
-Current script version: **1.3.14**.
+Current script version: **1.3.16**.
 
 ## Install
 
@@ -15,7 +15,7 @@ Current script version: **1.3.14**.
 3. Replace the editor contents with `yt-comment-timestamps.user.js` and save.
 4. Open a YouTube watch page and reload.
 
-To update later, paste the new file over the existing script in Violentmonkey. The `@version` header is the source of truth.
+To update later, paste the new file over the existing script in Violentmonkey, then reload the YouTube tab. The `@version` header is the source of truth.
 
 ## What it does
 
