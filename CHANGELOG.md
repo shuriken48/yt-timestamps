@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.3.17
+
+- Close the sidebar Products panel from its X and keep it closed for the rest of the video.
+
 ## 1.3.16
 
 - Keep the comment timestamps panel closed after its X. Keep a closed Chapters panel from being opened again.

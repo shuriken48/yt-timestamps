@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Comment Timestamps
 // @namespace    yt-timestamps
-// @version      1.3.16
+// @version      1.3.17
 // @description  Open native YouTube chapters when they exist; otherwise merge timestamps from comments, with a refresh button for newly loaded comments.
 // @match        https://www.youtube.com/*
 // @match        https://m.youtube.com/*
@@ -63,6 +63,7 @@
   let nativeLatchVideoId = null;
   let chaptersExpectedVideoId = null;
   let chaptersDismissedFor = null;
+  let productsDismissedFor = null;
   let descriptionDismissedFor = null;
   let transcriptDismissedFor = null;
   let timestampsDismissedFor = null;
@@ -568,6 +569,55 @@
     hideManagedPanels();
   }
 
+  function isProductPanelId(panelId) {
+    return typeof panelId === 'string' && panelId.startsWith('shopping_panel');
+  }
+
+  function productsDismissed() {
+    const videoId = activeVideoId();
+    return Boolean(videoId) && productsDismissedFor === videoId;
+  }
+
+  function productPanels() {
+    return [...document.querySelectorAll('ytd-engagement-panel-section-list-renderer[target-id]')].filter((panel) =>
+      isProductPanelId(panel.getAttribute('target-id') || '')
+    );
+  }
+
+  function hideProductPanels() {
+    for (const panel of productPanels()) hidePanelElement(panel);
+  }
+
+  function syncProductPanels() {
+    if (!productsDismissed()) return;
+    for (const panel of productPanels()) {
+      if (panel.style.getPropertyValue('display') === 'none') continue;
+      hidePanelElement(panel);
+    }
+  }
+
+  function releaseProductPanels() {
+    if (productsDismissed()) return;
+    for (const panel of productPanels()) {
+      if (panel.style.getPropertyValue('display') !== 'none') continue;
+      panel.style.removeProperty('display');
+      panel.removeAttribute('hidden');
+    }
+  }
+
+  function isProductCloseClick(nodes, panelId) {
+    if (!isProductPanelId(panelId)) return false;
+    if (nodes.some((node) => node?.nodeType === 1 && (node.localName || '').includes('chip'))) return false;
+    if (nodes.some(isCloseControl)) return true;
+    const inHeader = nodes.some((node) => node?.localName === 'ytd-engagement-panel-title-header-renderer');
+    if (!inHeader) return false;
+    return nodes.some(isHeaderButton) || nodes.some((node) => {
+      if (!node || node.nodeType !== 1) return false;
+      const label = `${node.getAttribute('aria-label') || ''} ${node.getAttribute('title') || ''}`;
+      return /\bcollapse\b/i.test(label);
+    });
+  }
+
   function releaseManagedPanels() {
     const panels = document.querySelectorAll('ytd-engagement-panel-section-list-renderer[target-id]');
     for (const panel of panels) {
@@ -662,6 +712,17 @@
     const headerButton =
       nodes.some(isHeaderButton) &&
       nodes.some((node) => node?.localName === 'ytd-engagement-panel-title-header-renderer');
+
+    // The Products X is labeled "collapse" and YouTube's hide command often
+    // misses the visible sidebar card. Hide every shopping panel for this video.
+    if (event.isTrusted && isProductCloseClick(nodes, panelId)) {
+      const videoId = activeVideoId();
+      if (videoId) productsDismissedFor = videoId;
+      hideProductPanels();
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
 
     if (event.isTrusted && isTranscriptCloseClick(nodes)) {
       const videoId = getVideoId();
@@ -2057,6 +2118,7 @@
     const keepChaptersClosed = chaptersDismissedFor === videoId;
     const keepDescriptionClosed = descriptionDismissedFor === videoId;
     const keepTranscriptClosed = transcriptDismissedFor === videoId;
+    const keepProductsClosed = productsDismissedFor === videoId;
     abortController?.abort();
     abortController = new AbortController();
     const { signal } = abortController;
@@ -2070,6 +2132,7 @@
     chaptersDismissedFor = keepChaptersClosed ? videoId : null;
     descriptionDismissedFor = keepDescriptionClosed ? videoId : null;
     transcriptDismissedFor = keepTranscriptClosed ? videoId : null;
+    productsDismissedFor = keepProductsClosed ? videoId : null;
     timestampsDismissedFor = stayClosed ? videoId : null;
     if (!stayClosed && document.documentElement.getAttribute('data-ytct-dismissed') !== videoId) {
       document.documentElement.removeAttribute('data-ytct-dismissed');
@@ -2078,6 +2141,7 @@
     if (!keepChaptersClosed) releaseManagedPanels();
     releaseDescriptionPanel();
     releaseTranscriptPanel();
+    releaseProductPanels();
     navigationStartedAt = performance.now();
     pageDataSeqAtNav = pageDataSeq;
     if (dataUpdatedForVideoId !== videoId) dataUpdatedForVideoId = null;
@@ -2205,6 +2269,7 @@
       syncDismissedChapters();
       syncDescriptionPanel();
       syncTranscriptPanel();
+      syncProductPanels();
     } catch (error) {
       console.warn('[yt-comment-timestamps]', error);
     }
